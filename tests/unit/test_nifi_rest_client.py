@@ -69,6 +69,12 @@ class NifiTestServer:
         if method in self.fail:
             return self.fail[method]
         split = urlsplit(path)
+        if method == "GET" and split.path == "/nifi-api/flow/current-user":
+            identity = f"CN={self.peers[-1]}" if self.peers else "anonymous"
+            return 200, json.dumps({"identity": identity, "anonymous": not self.peers})
+        return self._registry_clients(method, split, body)
+
+    def _registry_clients(self, method, split, body: dict | None) -> tuple[int, str]:
         parts = split.path.removeprefix(API).strip("/")
         if method == "GET" and not parts:
             return 200, json.dumps({"registries": list(self.clients.values())})
@@ -536,6 +542,10 @@ def nifi_https(pki):
         yield api
 
 
+def test_current_identity_without_a_certificate_is_anonymous(client):
+    assert client.current_identity() == "anonymous"
+
+
 class TestHttps:
     def test_tls_files_need_an_https_url(self, pki):
         """Over http urllib would ignore the TLS context and call in plain text."""
@@ -582,6 +592,11 @@ class TestHttps:
 
         assert [m for m, _, _ in nifi_https.requests] == ["GET", "POST"]
         assert nifi_https.peers == ["charm.nifi.test", "charm.nifi.test"]
+
+    def test_current_identity_is_the_charm_certificate(self, pki, nifi_https):
+        client = NifiRestClient(nifi_https.url, timeout=2, tls=pki.client_tls())
+        assert client.current_identity() == "CN=charm.nifi.test"
+        assert nifi_https.requests[-1][:2] == ("GET", "/nifi-api/flow/current-user")
 
     def test_renewed_certificate_is_used_on_the_next_call(self, pki, nifi_https):
         tls = pki.client_tls(cn="charm.before")

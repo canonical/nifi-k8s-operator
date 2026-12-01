@@ -3,7 +3,9 @@
 
 """Unit tests for the certificates relation: requests, files and statuses."""
 
+import dataclasses
 import datetime
+import json
 import pathlib
 import re
 import shutil
@@ -26,12 +28,18 @@ from charmlibs.interfaces.tls_certificates import (
     generate_certificate,
     generate_private_key,
 )
-from conftest import _SENSITIVE_KEY_SECRET, java_properties, make_ingress_relation
+from conftest import (
+    _SENSITIVE_KEY_SECRET,
+    SENSITIVE_KEY_VALUE,
+    java_properties,
+    make_ingress_relation,
+)
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 
 import constants
 from charm import NifiK8SOperatorCharm
+from nifi_rest_client import ClientTls, NifiAuthError, NifiClientError, NifiConnectionError
 from properties_manager import NifiPropertiesManager
 
 MODEL = "test-model"
@@ -81,7 +89,7 @@ def _assigned(issued: set[str]):
     return _get
 
 
-def _state(container, *, tls_relation=True, relations=(), model=None):
+def _state(container, *, tls_relation=True, relations=(), model=None, leader=False, secrets=()):
     """State with a certificates relation; pass a Relation to reuse it across runs."""
     rels = set(relations)
     if isinstance(tls_relation, ops.testing.Relation):
@@ -91,10 +99,17 @@ def _state(container, *, tls_relation=True, relations=(), model=None):
     return ops.testing.State(
         containers=[container],
         relations=rels,
-        secrets={_SENSITIVE_KEY_SECRET},
+        secrets={_SENSITIVE_KEY_SECRET, *secrets},
         config={constants.SENSITIVE_PROPS_KEY_CONFIG: _SENSITIVE_KEY_SECRET.id},
         model=model or ops.testing.Model(name=MODEL),
+        leader=leader,
     )
+
+
+# The marker the leader creates once NiFi is switched to HTTPS.
+_TLS_ENABLED = ops.testing.Secret(
+    tracked_content={"enabled": "true"}, label=constants.TLS_ENABLED_SECRET_LABEL, owner="app"
+)
 
 
 def _workload_file(out, context, path: str) -> pathlib.Path:
@@ -106,6 +121,15 @@ def _workload_file(out, context, path: str) -> pathlib.Path:
 def _pod_fqdn():
     with patch("charm.socket.getfqdn", return_value=POD_FQDN):
         yield
+
+
+@pytest.fixture(autouse=True)
+def _nifi_sees_the_charm():
+    """NiFi, over HTTPS, gives the charm's certificate the seeded admin's identity."""
+    with patch(
+        "nifi_rest_client.NifiRestClient.current_identity", return_value=f"CN={CHARM_IDENTITY_CN}"
+    ) as current_identity:
+        yield current_identity
 
 
 @pytest.fixture()
@@ -271,6 +295,10 @@ class TestStatuses:
         assert out.unit_status == ops.BlockedStatus(
             constants.MSG_TLS_DENIED.format(reason="domain not allowed")
         )
+        # A TLS problem doesn't hold back NiFi on HTTP.
+        properties = _workload_file(out, context, constants.NIFI_PROPERTIES_PATH).read_text()
+        assert f"nifi.web.http.port={constants.NIFI_PORT}" in properties
+        assert constants.SERVICE_NAME in out.get_container(constants.CONTAINER_NAME).plan.services
 
 
 @patch.object(
@@ -581,15 +609,17 @@ class TestNifiPropertiesMode:
     "get_assigned_certificate",
     _assigned({POD_FQDN, CHARM_IDENTITY_CN}),
 )
-class TestHttpsNotSwitchedOn:
-    def test_issued_certificates_keep_nifi_on_http(self, context, container, client_dir):
-        """The HTTPS settings exist but the charm doesn't use them yet."""
+class TestHttpsSwitch:
+    def test_issued_certificates_switch_nifi_to_https(self, context, container, client_dir):
         out = context.run(context.on.update_status(), _state(container))
-        properties = _workload_file(out, context, constants.NIFI_PROPERTIES_PATH).read_text()
-        assert f"nifi.web.http.port={constants.NIFI_PORT}" in properties
-        assert "nifi.web.https." not in properties
+        properties = java_properties(
+            _workload_file(out, context, constants.NIFI_PROPERTIES_PATH).read_text()
+        )
+        assert properties["nifi.web.https.host"] == POD_FQDN
+        assert properties["nifi.web.http.port"] == ""
         check = out.get_container(constants.CONTAINER_NAME).plan.checks[constants.READY_CHECK_NAME]
-        assert check.http == {"url": f"http://localhost:{constants.NIFI_PORT}/nifi/"}
+        assert check.tcp == {"port": constants.NIFI_HTTPS_PORT, "host": POD_FQDN}
+        assert out.opened_ports == {ops.testing.TCPPort(constants.NIFI_HTTPS_PORT)}
         assert out.unit_status == ops.ActiveStatus()
 
     def test_issued_certificate_maps_to_the_seeded_identity(self, context, container, client_dir):
@@ -745,3 +775,375 @@ class TestIssuedCertificateChecks:
         org = x509.NameAttribute(x509.NameOID.ORGANIZATION_NAME, "Org")
         out = self._run(context, container, server={"extra_names": (org,)})
         assert out.unit_status == ops.ActiveStatus()
+
+
+_BOTH_ISSUED = _assigned({POD_FQDN, CHARM_IDENTITY_CN})
+_NONE_ISSUED = _assigned(set())
+
+
+def _with_conf_from(out, context, container, tmp_path) -> ops.testing.Container:
+    """A container whose NiFi conf dir holds what an earlier run wrote there."""
+    conf = tmp_path / "conf"
+    shutil.copytree(_workload_file(out, context, f"{constants.NIFI_HOME}/conf"), conf)
+    return ops.testing.Container(
+        name=container.name,
+        can_connect=True,
+        layers=container.layers,
+        check_infos=container.check_infos,
+        mounts={"conf": ops.testing.Mount(location=f"{constants.NIFI_HOME}/conf", source=conf)},
+    )
+
+
+class TestTlsEnabledMarker:
+    @patch.object(TLSCertificatesRequiresV4, "get_assigned_certificate", _BOTH_ISSUED)
+    def test_leader_records_the_switch(self, context, container, client_dir):
+        out = context.run(context.on.update_status(), _state(container, leader=True))
+        assert out.unit_status == ops.ActiveStatus()
+        assert out.get_secret(label=constants.TLS_ENABLED_SECRET_LABEL)
+
+    @patch.object(TLSCertificatesRequiresV4, "get_assigned_certificate", _BOTH_ISSUED)
+    def test_non_leader_does_not_record_it(self, context, container, client_dir):
+        out = context.run(context.on.update_status(), _state(container))
+        assert not [s for s in out.secrets if s.label == constants.TLS_ENABLED_SECRET_LABEL]
+
+    @pytest.mark.parametrize("tls_relation", [False, True])
+    @patch.object(TLSCertificatesRequiresV4, "get_assigned_certificate", _NONE_ISSUED)
+    def test_not_recorded_on_http(self, context, container, client_dir, tls_relation):
+        out = context.run(
+            context.on.update_status(),
+            _state(container, tls_relation=tls_relation, leader=True),
+        )
+        assert not [s for s in out.secrets if s.label == constants.TLS_ENABLED_SECRET_LABEL]
+
+    @patch.object(TLSCertificatesRequiresV4, "get_assigned_certificate", _BOTH_ISSUED)
+    def test_recorded_only_once(self, context, container, client_dir):
+        out = context.run(
+            context.on.update_status(), _state(container, leader=True, secrets={_TLS_ENABLED})
+        )
+        assert out.unit_status == ops.ActiveStatus()
+        assert len([s for s in out.secrets if s.label == constants.TLS_ENABLED_SECRET_LABEL]) == 1
+
+    @pytest.mark.parametrize(
+        ("error", "identity", "status"),
+        [
+            (
+                NifiAuthError("HTTP 403"),
+                None,
+                ops.BlockedStatus(constants.MSG_NIFI_API_AUTH_FAILED),
+            ),
+            (NifiClientError("HTTP 500"), None, ops.BlockedStatus(constants.MSG_NIFI_API_ERROR)),
+            (None, "anonymous", ops.BlockedStatus(constants.MSG_NIFI_API_AUTH_FAILED)),
+            (
+                NifiConnectionError("refused"),
+                None,
+                ops.MaintenanceStatus(constants.MSG_NIFI_STARTING),
+            ),
+        ],
+    )
+    @patch.object(TLSCertificatesRequiresV4, "get_assigned_certificate", _BOTH_ISSUED)
+    def test_recorded_even_when_the_identity_check_fails(
+        self, context, container, client_dir, _nifi_sees_the_charm, error, identity, status
+    ):
+        """nifi.properties is already HTTPS, so a replaced pod must not come back on HTTP."""
+        _nifi_sees_the_charm.side_effect = error
+        _nifi_sees_the_charm.return_value = identity
+        out = context.run(context.on.update_status(), _state(container, leader=True))
+        assert out.unit_status == status
+        assert out.get_secret(label=constants.TLS_ENABLED_SECRET_LABEL)
+
+
+class TestHttpsIsSticky:
+    @pytest.mark.parametrize("leader", [True, False])
+    def test_relation_removed_goes_blocked_and_keeps_nifi(
+        self, context, container, client_dir, leader
+    ):
+        state = _state(container, tls_relation=False, leader=leader, secrets={_TLS_ENABLED})
+        out = context.run(context.on.update_status(), state)
+        assert out.unit_status == ops.BlockedStatus(constants.MSG_TLS_CANNOT_DISABLE)
+        assert not _workload_file(out, context, constants.NIFI_PROPERTIES_PATH).exists()
+        assert not out.get_container(constants.CONTAINER_NAME).plan.services
+
+    def test_key_rotation_while_blocked_starts_nifi_again(
+        self, context, rotation_container_factory, client_dir
+    ):
+        """Rotation stops NiFi; reconcile then stops at Blocked, so NiFi must start again."""
+        secret = ops.testing.Secret(
+            tracked_content={constants.SENSITIVE_PROPS_KEY_FIELD: SENSITIVE_KEY_VALUE},
+            latest_content={constants.SENSITIVE_PROPS_KEY_FIELD: "rotated-key-1234567890"},
+        )
+        state = ops.testing.State(
+            containers=[rotation_container_factory(SENSITIVE_KEY_VALUE)],
+            secrets={secret, _TLS_ENABLED},
+            config={constants.SENSITIVE_PROPS_KEY_CONFIG: secret.id},
+        )
+        out = context.run(context.on.secret_changed(secret), state)
+        assert out.unit_status == ops.BlockedStatus(constants.MSG_TLS_CANNOT_DISABLE)
+        services = out.get_container(constants.CONTAINER_NAME).service_statuses
+        assert services[constants.SERVICE_NAME] == ops.pebble.ServiceStatus.ACTIVE
+
+    @patch.object(TLSCertificatesRequiresV4, "get_assigned_certificate", _NONE_ISSUED)
+    def test_key_rotation_on_a_waiting_new_unit_keeps_nifi_stopped(
+        self, context, rotation_container_factory, client_dir
+    ):
+        """NiFi was stopped, waiting for its TLS files; rotation must not start it."""
+        container = dataclasses.replace(
+            rotation_container_factory(SENSITIVE_KEY_VALUE),
+            service_statuses={constants.SERVICE_NAME: ops.pebble.ServiceStatus.INACTIVE},
+        )
+        secret = ops.testing.Secret(
+            tracked_content={constants.SENSITIVE_PROPS_KEY_FIELD: SENSITIVE_KEY_VALUE},
+            latest_content={constants.SENSITIVE_PROPS_KEY_FIELD: "rotated-key-1234567890"},
+        )
+        state = ops.testing.State(
+            containers=[container],
+            relations={ops.testing.Relation(constants.CERTIFICATES_RELATION)},
+            secrets={secret, _TLS_ENABLED},
+            config={constants.SENSITIVE_PROPS_KEY_CONFIG: secret.id},
+        )
+        out = context.run(context.on.secret_changed(secret), state)
+        assert out.unit_status == ops.WaitingStatus(constants.MSG_TLS_WAITING)
+        services = out.get_container(constants.CONTAINER_NAME).service_statuses
+        assert services[constants.SERVICE_NAME] == ops.pebble.ServiceStatus.INACTIVE
+
+    @patch.object(TLSCertificatesRequiresV4, "get_assigned_certificate", _NONE_ISSUED)
+    def test_key_rotation_before_the_charm_wrote_nifi_properties_is_deferred(
+        self, context, rotation_container_factory, client_dir, tmp_path
+    ):
+        """A new pod still has the rock's nifi.properties, with no key to rotate from."""
+        container = dataclasses.replace(
+            rotation_container_factory(""),
+            service_statuses={constants.SERVICE_NAME: ops.pebble.ServiceStatus.INACTIVE},
+        )
+        secret = ops.testing.Secret(
+            tracked_content={constants.SENSITIVE_PROPS_KEY_FIELD: SENSITIVE_KEY_VALUE},
+            latest_content={constants.SENSITIVE_PROPS_KEY_FIELD: "rotated-key-1234567890"},
+        )
+        state = ops.testing.State(
+            containers=[container],
+            relations={ops.testing.Relation(constants.CERTIFICATES_RELATION)},
+            secrets={secret, _TLS_ENABLED},
+            config={constants.SENSITIVE_PROPS_KEY_CONFIG: secret.id},
+        )
+        out = context.run(context.on.secret_changed(secret), state)
+        assert out.unit_status == ops.WaitingStatus(constants.MSG_TLS_WAITING)
+        assert [e.name for e in out.deferred] == ["secret_changed"]
+        assert out.get_secret(id=secret.id).tracked_content == secret.tracked_content
+        assert not context.exec_history
+        properties = (tmp_path / "conf" / "nifi.properties").read_text()
+        assert "rotated-key" not in properties
+
+    def test_https_is_permanent_before_the_marker_exists(
+        self, context, container, client_dir, tmp_path, _nifi_sees_the_charm
+    ):
+        """A non-leader can't record the marker; its nifi.properties keeps HTTPS."""
+        _nifi_sees_the_charm.side_effect = NifiConnectionError("still starting")
+        with patch.object(TLSCertificatesRequiresV4, "get_assigned_certificate", _BOTH_ISSUED):
+            first = context.run(context.on.update_status(), _state(container))
+        assert not [s for s in first.secrets if s.label == constants.TLS_ENABLED_SECRET_LABEL]
+        on_https = _with_conf_from(first, context, container, tmp_path)
+
+        removed = context.run(context.on.update_status(), _state(on_https, tls_relation=False))
+        assert removed.unit_status == ops.BlockedStatus(constants.MSG_TLS_CANNOT_DISABLE)
+        with patch.object(TLSCertificatesRequiresV4, "get_assigned_certificate", _NONE_ISSUED):
+            re_added = context.run(context.on.update_status(), _state(on_https))
+        assert re_added.unit_status == ops.WaitingStatus(constants.MSG_TLS_WAITING)
+        properties = (tmp_path / "conf" / "nifi.properties").read_text()
+        assert f"nifi.web.https.port={constants.NIFI_HTTPS_PORT}" in properties
+
+    @patch.object(TLSCertificatesRequiresV4, "get_assigned_certificate", _NONE_ISSUED)
+    def test_new_unit_waits_for_its_files_with_nifi_stopped(self, context, container, client_dir):
+        state = _state(container, secrets={_TLS_ENABLED})
+        out = context.run(context.on.update_status(), state)
+        assert out.unit_status == ops.WaitingStatus(constants.MSG_TLS_WAITING)
+        assert not _workload_file(out, context, constants.NIFI_PROPERTIES_PATH).exists()
+        assert not out.get_container(constants.CONTAINER_NAME).plan.services
+
+    @patch.object(TLSCertificatesRequiresV4, "get_assigned_certificate", _NONE_ISSUED)
+    def test_without_the_marker_pending_certificates_keep_http(
+        self, context, container, client_dir
+    ):
+        out = context.run(context.on.update_status(), _state(container))
+        assert out.unit_status == ops.WaitingStatus(constants.MSG_TLS_WAITING)
+        properties = _workload_file(out, context, constants.NIFI_PROPERTIES_PATH).read_text()
+        assert f"nifi.web.http.port={constants.NIFI_PORT}" in properties
+
+
+class TestRenewalNotHeldBack:
+    @patch.object(TLSCertificatesRequiresV4, "get_assigned_certificate", _BOTH_ISSUED)
+    def test_tls_files_written_while_git_registry_waits(
+        self, context, container, client_dir, git_registry_relation_empty
+    ):
+        out = context.run(
+            context.on.update_status(),
+            _state(container, relations={git_registry_relation_empty}, secrets={_TLS_ENABLED}),
+        )
+        assert out.unit_status == ops.WaitingStatus(constants.MSG_GIT_REGISTRY_NOT_READY)
+        assert (client_dir / "cert.pem").exists()
+
+
+class TestRestarts:
+    """NiFi reads authorizers.xml only over HTTPS, so only then does a change restart it."""
+
+    @pytest.mark.parametrize(
+        ("issued", "restarts"),
+        [(_BOTH_ISSUED, True), (_NONE_ISSUED, False)],
+        ids=["https", "http"],
+    )
+    def test_authorizers_change(self, context, container, client_dir, issued, restarts):
+        running = dataclasses.replace(
+            container, service_statuses={constants.SERVICE_NAME: ops.pebble.ServiceStatus.ACTIVE}
+        )
+        with (
+            patch.object(TLSCertificatesRequiresV4, "get_assigned_certificate", issued),
+            patch.object(NifiK8SOperatorCharm, "_write_authorizers_xml", return_value=True),
+            patch.object(NifiK8SOperatorCharm, "_write_nifi_properties", return_value=False),
+            patch.object(NifiK8SOperatorCharm, "_service_is_running", return_value=True),
+            patch.object(ops.Container, "restart") as restart,
+        ):
+            context.run(context.on.update_status(), _state(running))
+        assert restart.called is restarts
+
+    @patch.object(TLSCertificatesRequiresV4, "get_assigned_certificate", _BOTH_ISSUED)
+    def test_switch_restarts_nifi_even_if_recording_it_fails(self, context, container, client_dir):
+        with (
+            patch.object(NifiK8SOperatorCharm, "_service_is_running", return_value=True),
+            patch.object(ops.Application, "add_secret", side_effect=ops.ModelError("failed")),
+            patch.object(ops.Container, "restart") as restart,
+            pytest.raises(Exception, match="failed"),
+        ):
+            context.run(context.on.update_status(), _state(container, leader=True))
+        assert restart.called
+
+
+@patch.object(TLSCertificatesRequiresV4, "get_assigned_certificate", _BOTH_ISSUED)
+class TestHttpsApiClient:
+    def test_calls_the_pod_fqdn_with_the_charm_certificate(self, context, container, client_dir):
+        with context(context.on.update_status(), _state(container)) as mgr:
+            client = mgr.charm._nifi_api_client(https=True)
+        assert client._api_url == f"https://{POD_FQDN}:{constants.NIFI_HTTPS_PORT}/nifi-api"
+        assert client._tls == ClientTls(
+            ca=client_dir / "ca.pem", cert=client_dir / "cert.pem", key=client_dir / "key.pem"
+        )
+
+    def test_http_stays_on_localhost(self, context, container, client_dir):
+        with context(context.on.update_status(), _state(container)) as mgr:
+            client = mgr.charm._nifi_api_client(https=False)
+        assert client._api_url == f"http://localhost:{constants.NIFI_PORT}/nifi-api"
+        assert client._tls is None
+
+
+class TestIngressFollowsWhatNifiServes:
+    @staticmethod
+    def _ingress(out, relation) -> dict:
+        data = out.get_relation(relation.id).local_app_data
+        return {"port": int(data["port"]), "scheme": json.loads(data.get("scheme", '"http"'))}
+
+    @patch.object(TLSCertificatesRequiresV4, "get_assigned_certificate", _BOTH_ISSUED)
+    def test_switches_to_https_with_nifi(self, context, container, client_dir):
+        ingress = make_ingress_relation("http://10.0.0.1/m-nifi")
+        out = context.run(
+            context.on.update_status(), _state(container, relations={ingress}, leader=True)
+        )
+        assert out.unit_status == ops.ActiveStatus()
+        assert self._ingress(out, ingress) == {"port": 8443, "scheme": "https"}
+
+    def test_stays_http_until_nifi_has_switched(self, context, container, client_dir, tmp_path):
+        """Reconcile stops (no ingress URL yet) before nifi.properties switches to HTTPS."""
+        with patch.object(TLSCertificatesRequiresV4, "get_assigned_certificate", _NONE_ISSUED):
+            first = context.run(context.on.update_status(), _state(container))
+        on_http = _with_conf_from(first, context, container, tmp_path)
+        ingress = make_ingress_relation()
+        with patch.object(TLSCertificatesRequiresV4, "get_assigned_certificate", _BOTH_ISSUED):
+            out = context.run(
+                context.on.update_status(), _state(on_http, relations={ingress}, leader=True)
+            )
+        assert out.unit_status == ops.WaitingStatus(constants.MSG_INGRESS_NOT_READY)
+        assert self._ingress(out, ingress) == {"port": 8080, "scheme": "http"}
+
+    def test_stays_https_when_reconcile_stops_early(
+        self, context, container, client_dir, tmp_path
+    ):
+        with patch.object(TLSCertificatesRequiresV4, "get_assigned_certificate", _BOTH_ISSUED):
+            first = context.run(context.on.update_status(), _state(container))
+        on_https = _with_conf_from(first, context, container, tmp_path)
+        ingress = make_ingress_relation()
+        out = context.run(
+            context.on.update_status(),
+            _state(on_https, relations={ingress}, leader=True, secrets={_TLS_ENABLED}),
+        )
+        assert out.unit_status == ops.WaitingStatus(constants.MSG_TLS_WAITING)
+        assert self._ingress(out, ingress) == {"port": 8443, "scheme": "https"}
+
+    def test_follows_nifi_properties_before_the_marker_exists(
+        self, context, container, client_dir, tmp_path
+    ):
+        """With nifi.properties on HTTPS and no marker, ingress follows nifi.properties."""
+        with patch.object(TLSCertificatesRequiresV4, "get_assigned_certificate", _BOTH_ISSUED):
+            first = context.run(context.on.update_status(), _state(container))
+        on_https = _with_conf_from(first, context, container, tmp_path)
+        ingress = make_ingress_relation()
+        out = context.run(
+            context.on.update_status(), _state(on_https, relations={ingress}, leader=True)
+        )
+        assert out.unit_status == ops.WaitingStatus(constants.MSG_TLS_WAITING)
+        assert self._ingress(out, ingress) == {"port": 8443, "scheme": "https"}
+
+    @pytest.mark.parametrize(("secrets", "expected"), [((), 8080), ({_TLS_ENABLED}, 8443)])
+    def test_unreadable_nifi_properties_uses_the_marker(
+        self, context, container, client_dir, secrets, expected
+    ):
+        read = NifiPropertiesManager.get_nifi_property
+
+        def failing_https_port(container, name):
+            if name == "nifi.web.https.port":
+                raise ops.pebble.PathError("generic-file-error", "unreadable")
+            return read(container, name)
+
+        ingress = make_ingress_relation()
+        with patch("charm.NifiPropertiesManager.get_nifi_property", failing_https_port):
+            out = context.run(
+                context.on.update_status(),
+                _state(
+                    container,
+                    tls_relation=False,
+                    relations={ingress},
+                    leader=True,
+                    secrets=secrets,
+                ),
+            )
+        assert self._ingress(out, ingress)["port"] == expected
+
+    @patch.object(TLSCertificatesRequiresV4, "get_assigned_certificate", _NONE_ISSUED)
+    def test_new_pod_with_the_rocks_nifi_properties_uses_the_marker(
+        self, context, container, client_dir, tmp_path
+    ):
+        """The rock ships an HTTP nifi.properties; the charm hasn't written its own yet."""
+        conf = tmp_path / "conf"
+        conf.mkdir()
+        (conf / "nifi.properties").write_text(
+            "nifi.web.http.port=8080\nnifi.web.https.host=\nnifi.web.https.port=\n"
+        )
+        new_pod = dataclasses.replace(
+            container,
+            mounts={
+                "conf": ops.testing.Mount(location=f"{constants.NIFI_HOME}/conf", source=conf)
+            },
+        )
+        ingress = make_ingress_relation()
+        out = context.run(
+            context.on.update_status(),
+            _state(new_pod, relations={ingress}, leader=True, secrets={_TLS_ENABLED}),
+        )
+        assert out.unit_status == ops.WaitingStatus(constants.MSG_TLS_WAITING)
+        assert self._ingress(out, ingress) == {"port": 8443, "scheme": "https"}
+        assert "nifi.web.https.port=\n" in (conf / "nifi.properties").read_text()
+
+    def test_new_pod_uses_the_marker(self, context, container, client_dir):
+        """Before the workload can be read, HTTPS if NiFi was switched before."""
+        offline = dataclasses.replace(container, can_connect=False)
+        ingress = make_ingress_relation()
+        out = context.run(
+            context.on.update_status(),
+            _state(offline, relations={ingress}, leader=True, secrets={_TLS_ENABLED}),
+        )
+        assert self._ingress(out, ingress) == {"port": 8443, "scheme": "https"}

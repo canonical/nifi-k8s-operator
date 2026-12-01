@@ -20,6 +20,7 @@ from urllib.parse import urlencode, urlsplit
 logger = logging.getLogger(__name__)
 
 REGISTRY_CLIENTS_PATH = "/controller/registry-clients"
+CURRENT_USER_PATH = "/flow/current-user"
 # HTTP statuses that mean NiFi is still starting or briefly unavailable
 # (502/504 if a proxy sits in front of it).
 RETRYABLE_STATUSES = frozenset({502, 503, 504})
@@ -71,7 +72,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class NifiRestClient:
-    """Thin client for NiFi's /nifi-api/controller/registry-clients endpoints.
+    """Thin client for the NiFi API calls the charm makes.
 
     Without `tls`, it calls NiFi over plain HTTP. With `tls`, it verifies NiFi's
     certificate and presents the charm's client certificate. The files are read
@@ -177,6 +178,17 @@ class NifiRestClient:
             error=error,
             body={"revision": {"version": 0}, "component": component},
         )
+
+    def current_identity(self) -> str:
+        """Return the identity NiFi gives this client, e.g. `CN=...` or `anonymous`.
+
+        Raises:
+            NifiConnectionError: If the NiFi API is not reachable.
+            NifiAuthError: If the TLS check fails or NiFi answers 401/403.
+            NifiClientError: If the API call fails with other HTTP errors.
+        """
+        result = self._request("GET", CURRENT_USER_PATH, error="Failed to get the current user")
+        return result.get("identity") or ""
 
     def delete_registry_client(self, name: str) -> bool:
         """Delete a flow registry client by name. Returns True if deleted."""

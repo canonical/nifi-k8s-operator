@@ -699,6 +699,100 @@ class TestSensitivePropsKeyRotation:
         content = container.mounts["conf"].source.joinpath("nifi.properties").read_text()
         assert f"nifi.sensitive.props.key={SENSITIVE_KEY_VALUE}" in content
 
+    def test_fixing_an_unusable_key_on_first_deploy_takes_the_new_revision(
+        self, context, container
+    ):
+        """Nothing was ever written with the short key, so there's nothing to rotate."""
+        secret = ops.testing.Secret(
+            tracked_content={constants.SENSITIVE_PROPS_KEY_FIELD: "short"},
+            latest_content={constants.SENSITIVE_PROPS_KEY_FIELD: SENSITIVE_KEY_VALUE},
+        )
+        state = ops.testing.State(
+            containers=[container],
+            secrets={secret},
+            config={constants.SENSITIVE_PROPS_KEY_CONFIG: secret.id},
+        )
+        out = context.run(context.on.secret_changed(secret), state)
+        assert out.unit_status == ops.ActiveStatus()
+        assert not out.deferred
+        assert not context.exec_history
+        root = out.get_container(constants.CONTAINER_NAME).get_filesystem(context)
+        properties = (root / constants.NIFI_PROPERTIES_PATH.lstrip("/")).read_text()
+        assert f"nifi.sensitive.props.key={SENSITIVE_KEY_VALUE}" in properties
+
+    def test_short_key_on_a_running_pod_keeps_tracking_the_flows_key(
+        self, context, rotation_container_factory
+    ):
+        """A replaced pod reads the tracked revision, so it must stay the flow's key."""
+        secret = ops.testing.Secret(
+            tracked_content={constants.SENSITIVE_PROPS_KEY_FIELD: SENSITIVE_KEY_VALUE},
+            latest_content={constants.SENSITIVE_PROPS_KEY_FIELD: "short"},
+        )
+        state = ops.testing.State(
+            containers=[rotation_container_factory(SENSITIVE_KEY_VALUE)],
+            secrets={secret},
+            config={constants.SENSITIVE_PROPS_KEY_CONFIG: secret.id},
+        )
+        out = context.run(context.on.secret_changed(secret), state)
+        assert out.unit_status == ops.BlockedStatus(constants.MSG_SENSITIVE_KEY_TOO_SHORT)
+        assert out.get_secret(id=secret.id).tracked_content == secret.tracked_content
+        assert not context.exec_history
+
+    def test_failed_rotation_keeps_tracking_the_flows_key(
+        self, context, rotation_container_factory
+    ):
+        secret = ops.testing.Secret(
+            tracked_content={constants.SENSITIVE_PROPS_KEY_FIELD: SENSITIVE_KEY_VALUE},
+            latest_content={constants.SENSITIVE_PROPS_KEY_FIELD: "rotated-key-1234567890"},
+        )
+        state = ops.testing.State(
+            containers=[rotation_container_factory(SENSITIVE_KEY_VALUE, rotate_fails=True)],
+            secrets={secret},
+            config={constants.SENSITIVE_PROPS_KEY_CONFIG: secret.id},
+        )
+        out = context.run(context.on.secret_changed(secret), state)
+        assert out.unit_status == ops.BlockedStatus(constants.MSG_KEY_ROTATION_FAILED)
+        assert out.get_secret(id=secret.id).tracked_content == secret.tracked_content
+
+    def test_rotating_to_the_current_key_does_not_restart_nifi(
+        self, context, rotation_container_factory
+    ):
+        """E.g. a second deferred secret-changed, after the first already rotated."""
+        secret = ops.testing.Secret(
+            tracked_content={constants.SENSITIVE_PROPS_KEY_FIELD: "old-key-1234567890"},
+            latest_content={constants.SENSITIVE_PROPS_KEY_FIELD: SENSITIVE_KEY_VALUE},
+        )
+        state = ops.testing.State(
+            containers=[rotation_container_factory(SENSITIVE_KEY_VALUE)],
+            secrets={secret},
+            config={constants.SENSITIVE_PROPS_KEY_CONFIG: secret.id},
+        )
+        out = context.run(context.on.secret_changed(secret), state)
+        assert out.unit_status == ops.ActiveStatus()
+        assert not context.exec_history
+        assert out.get_secret(id=secret.id).tracked_content == secret.latest_content
+
+    def test_unreadable_nifi_properties_defers_the_rotation(
+        self, context, rotation_container_factory
+    ):
+        secret = ops.testing.Secret(
+            tracked_content={constants.SENSITIVE_PROPS_KEY_FIELD: SENSITIVE_KEY_VALUE},
+            latest_content={constants.SENSITIVE_PROPS_KEY_FIELD: "rotated-key-1234567890"},
+        )
+        state = ops.testing.State(
+            containers=[rotation_container_factory(SENSITIVE_KEY_VALUE)],
+            secrets={secret},
+            config={constants.SENSITIVE_PROPS_KEY_CONFIG: secret.id},
+        )
+        with patch(
+            "charm.NifiPropertiesManager.get_nifi_property",
+            side_effect=ops.pebble.PathError("generic-file-error", "unreadable"),
+        ):
+            out = context.run(context.on.secret_changed(secret), state)
+        assert [e.name for e in out.deferred] == ["secret_changed"]
+        assert out.get_secret(id=secret.id).tracked_content == secret.tracked_content
+        assert not context.exec_history
+
 
 class TestIngressRelation:
     @staticmethod

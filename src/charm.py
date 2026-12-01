@@ -27,6 +27,7 @@ from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 import constants
 from nifi_rest_client import (
+    ClientTls,
     NifiAuthError,
     NifiClientError,
     NifiConnectionError,
@@ -90,7 +91,6 @@ class NifiK8SOperatorCharm(ops.CharmBase):
         super().__init__(framework)
         self._container = self.unit.get_container(constants.CONTAINER_NAME)
         self._renderer = NifiPropertiesManager()
-        self._nifi_client = NifiRestClient(f"http://localhost:{constants.NIFI_PORT}")
         self.git_registry = git.GitRequires(
             self,
             constants.GIT_REGISTRY_RELATION,
@@ -142,7 +142,7 @@ class NifiK8SOperatorCharm(ops.CharmBase):
         ]:
             self.framework.observe(event, self._reconcile)
 
-    def _configure_git_registry_client(self) -> None:
+    def _configure_git_registry_client(self, client: NifiRestClient) -> None:
         """Configure NiFi flow registry client via REST API using git-registry relation data.
 
         Raises:
@@ -163,28 +163,28 @@ class NifiK8SOperatorCharm(ops.CharmBase):
                 constants.MSG_GIT_REGISTRY_SSH_UNSUPPORTED, ops.BlockedStatus
             )
 
-        self._nifi_client.create_or_update_registry_client(
+        client.create_or_update_registry_client(
             name=constants.FLOW_REGISTRY_CLIENT_NAME,
             repository_url=info.repository_url,
             branch=info.tracking_ref or "main",
             token=getattr(info, "credentials_personal_access_token", None),
         )
 
-    def _delete_git_registry_client(self) -> None:
+    def _delete_git_registry_client(self, client: NifiRestClient) -> None:
         """Delete NiFi flow registry client via REST API.
 
         Best-effort, except when NiFi rejects the charm's identity: that needs the
         operator, so it raises ExitWithStatusError(BlockedStatus).
         """
         try:
-            self._nifi_client.delete_registry_client(constants.FLOW_REGISTRY_CLIENT_NAME)
+            client.delete_registry_client(constants.FLOW_REGISTRY_CLIENT_NAME)
         except NifiAuthError as e:
             logger.error("NiFi API rejected the charm's identity: %s", e)
             raise ExitWithStatusError(constants.MSG_NIFI_API_AUTH_FAILED, ops.BlockedStatus)
         except NifiClientError as e:
             logger.warning("Failed to delete flow registry client (best-effort): %s", e)
 
-    def _reconcile_git_registry(self) -> None:
+    def _reconcile_git_registry(self, client: NifiRestClient) -> None:
         """Reconcile git-registry: configure registry client if relation is ready, else clean up.
 
         Raises:
@@ -193,11 +193,11 @@ class NifiK8SOperatorCharm(ops.CharmBase):
             ExitWithStatusError(MaintenanceStatus): If NiFi API is not yet reachable.
         """
         if not self.git_registry.relations:
-            self._delete_git_registry_client()
+            self._delete_git_registry_client(client)
             return
 
         try:
-            self._configure_git_registry_client()
+            self._configure_git_registry_client(client)
         except NifiConnectionError as e:
             logger.warning("NiFi API not reachable yet, Juju will retry on next hook: %s", e)
             raise ExitWithStatusError(constants.MSG_NIFI_STARTING, ops.MaintenanceStatus)
@@ -216,19 +216,39 @@ class NifiK8SOperatorCharm(ops.CharmBase):
         if self.git_registry.relations and not self.git_registry.is_ready():
             raise ExitWithStatusError(constants.MSG_GIT_REGISTRY_NOT_READY, ops.WaitingStatus)
 
-    def _open_port_and_publish_ingress(self) -> None:
+    def _open_port_and_publish_ingress(self, https: bool) -> None:
         """Open NiFi's web port and send it, with the scheme, to the ingress provider.
+
+        `https` must be what NiFi serves now, so the ingress provider never calls
+        HTTPS before NiFi is switched.
 
         The port is opened first: the library tells the provider whether it is open.
         Only the leader writes the port and scheme; every unit writes its address.
         In early hooks Juju may not have an address for the unit yet; a later
         hook publishes then.
         """
-        self.unit.set_ports(constants.NIFI_PORT)
+        port = constants.NIFI_HTTPS_PORT if https else constants.NIFI_PORT
+        self.unit.set_ports(port)
         binding = self.model.get_binding(constants.INGRESS_RELATION)
         if binding is None or binding.network.bind_address is None:
             return
-        self.ingress.provide_ingress_requirements(scheme="http", port=constants.NIFI_PORT)
+        self.ingress.provide_ingress_requirements(scheme="https" if https else "http", port=port)
+
+    def _serving_https(self) -> bool:
+        """Whether NiFi serves HTTPS, or will once this unit's files are written.
+
+        True if nifi.properties has the HTTPS port, or if HTTPS was enabled before:
+        a new pod starts with the rock's HTTP nifi.properties until the charm
+        writes its own.
+        """
+        try:
+            if self._container.can_connect() and NifiPropertiesManager.get_nifi_property(
+                self._container, "nifi.web.https.port"
+            ):
+                return True
+        except ops.pebble.Error as e:
+            logger.warning("Cannot read nifi.properties; using the TLS marker: %s", e)
+        return self._tls_enabled()
 
     def _check_ingress(self) -> None:
         """If an ingress relation exists but no URL has been published yet, raise.
@@ -416,10 +436,9 @@ class NifiK8SOperatorCharm(ops.CharmBase):
 
         Renewals keep the same file names, so NiFi can reload them in place.
         """
-        # TODO: the three files are pushed one by one, so a new key can
-        # briefly sit next to the old certificate. Harmless while NiFi serves HTTP;
-        # once NiFi reloads these files, write the certificate and key so it never
-        # reads a mismatched pair.
+        # TODO: the three files are pushed one by one, so NiFi may briefly read a
+        # new key next to the old certificate (e.g. after the relation is re-added).
+        # Write the certificate and key together so it never sees a mismatched pair.
         try:
             self._push_if_changed(constants.TLS_KEY_PATH, f"{key}\n", 0o600)
             self._push_if_changed(
@@ -499,25 +518,18 @@ class NifiK8SOperatorCharm(ops.CharmBase):
         ):
             raise ExitWithStatusError(constants.MSG_TLS_SUBJECT_CHANGED, ops.BlockedStatus)
 
-    def _reconcile_tls(self) -> None:
-        """Write the certificates from the `certificates` relation, once issued.
+    def _reconcile_tls(self, relation: ops.Relation) -> bool:
+        """Check and write this relation's certificates, once issued.
 
-        NiFi doesn't use these files yet; it still serves HTTP. Without the
-        relation, existing files are left in place, but they don't outlive the
-        pod: the library deletes its secrets when the relation is removed, so
-        nothing can write them again after a restart.
+        Returns whether both sets of files are written for this relation. A
+        renewal also leaves a request pending for a while; the current files
+        stay valid then, so this stays True.
 
         Raises:
             ExitWithStatusError(BlockedStatus): If the names can't fit a certificate,
                 the provider denied a request, or an issued certificate fails
                 `_check_issued_certificates`.
-            ExitWithStatusError(WaitingStatus): Until this relation's certificates are
-                first written.
         """
-        relation = self.model.get_relation(constants.CERTIFICATES_RELATION)
-        if not relation:
-            return
-
         server_request = self._server_certificate_request()
         identity_request = self._charm_identity_request()
         if server_request is None or identity_request is None:
@@ -540,20 +552,112 @@ class NifiK8SOperatorCharm(ops.CharmBase):
         if server_cert and identity_cert:
             self._write_client_files([(constants.TLS_RELATION_ID_FILE, str(relation.id), 0o644)])
 
-        # A renewal also leaves a request pending for a while; the current files
-        # stay valid then, so only wait until this relation's first certificates
-        # are written.
-        if not self._tls_files_written(relation):
-            raise ExitWithStatusError(constants.MSG_TLS_WAITING, ops.WaitingStatus)
+        return self._tls_files_written(relation)
+
+    def _tls_enabled(self) -> bool:
+        """Whether NiFi was switched to HTTPS before, so it must never go back to HTTP."""
+        try:
+            self.model.get_secret(label=constants.TLS_ENABLED_SECRET_LABEL)
+        except ops.SecretNotFoundError:
+            return False
+        return True
+
+    def _mark_tls_enabled(self) -> None:
+        """Record that NiFi is switched to HTTPS, as an app secret every unit can read.
+
+        A secret rather than peer data, since the charm has no peer relation.
+        Recorded right after the switch, before NiFi answers over HTTPS, so a
+        replaced pod never comes back on HTTP.
+        """
+        if self.unit.is_leader() and not self._tls_enabled():
+            self.app.add_secret(
+                {"enabled": "true"},
+                label=constants.TLS_ENABLED_SECRET_LABEL,
+                description="NiFi is switched to HTTPS; the charm never goes back to HTTP",
+            )
+
+    def _decide_https(self) -> tuple[bool, ExitWithStatusError | None]:
+        """Write this unit's TLS files and return whether NiFi should serve HTTPS.
+
+        Once NiFi is switched to HTTPS it never goes back, so a TLS problem stops
+        reconcile here. On HTTP, the problem is returned instead, to report after
+        HTTP is set up.
+
+        Returns:
+            Whether to serve HTTPS, and the TLS status to report last (or None).
+
+        Raises:
+            ExitWithStatusError: On HTTPS only: Blocked if the relation is gone or
+                `_reconcile_tls` blocks, Waiting until this unit's files are written.
+        """
+        relation = self.model.get_relation(constants.CERTIFICATES_RELATION)
+        if not relation:
+            if self._serving_https():
+                raise ExitWithStatusError(constants.MSG_TLS_CANNOT_DISABLE, ops.BlockedStatus)
+            return False, None
+        try:
+            if self._reconcile_tls(relation):
+                return True, None
+            tls_status = ExitWithStatusError(constants.MSG_TLS_WAITING, ops.WaitingStatus)
+        except ExitWithStatusError as e:
+            tls_status = e
+        if self._serving_https():
+            raise tls_status
+        return False, tls_status
+
+    def _nifi_api_client(self, https: bool) -> NifiRestClient:
+        """A client for NiFi's API: HTTP on localhost, or HTTPS with the charm's certificate.
+
+        Over HTTPS it calls the pod FQDN, the name on NiFi's certificate.
+        """
+        if not https:
+            return NifiRestClient(f"http://localhost:{constants.NIFI_PORT}")
+        directory = self._client_tls_dir()
+        return NifiRestClient(
+            f"https://{socket.getfqdn()}:{constants.NIFI_HTTPS_PORT}",
+            tls=ClientTls(
+                ca=directory / "ca.pem", cert=directory / "cert.pem", key=directory / "key.pem"
+            ),
+        )
+
+    def _check_charm_identity(self, client: NifiRestClient) -> None:
+        """Check NiFi sees the charm as the seeded admin, not as anonymous or another name.
+
+        Raises:
+            ExitWithStatusError(MaintenanceStatus): If NiFi isn't answering yet.
+            ExitWithStatusError(BlockedStatus): If NiFi rejects the charm's certificate
+                or gives it another identity.
+        """
+        try:
+            identity = client.current_identity()
+        except NifiConnectionError as e:
+            logger.warning("NiFi API not reachable yet, Juju will retry on next hook: %s", e)
+            raise ExitWithStatusError(constants.MSG_NIFI_STARTING, ops.MaintenanceStatus)
+        except NifiAuthError as e:
+            logger.error("NiFi API rejected the charm's identity: %s", e)
+            raise ExitWithStatusError(constants.MSG_NIFI_API_AUTH_FAILED, ops.BlockedStatus)
+        except NifiClientError as e:
+            logger.exception("Failed to get the charm's identity from NiFi: %s", e)
+            raise ExitWithStatusError(constants.MSG_NIFI_API_ERROR, ops.BlockedStatus)
+        expected = self._charm_identity()
+        if identity != expected:
+            logger.error("NiFi sees the charm as %r, expected %r", identity, expected)
+            raise ExitWithStatusError(constants.MSG_NIFI_API_AUTH_FAILED, ops.BlockedStatus)
 
     def _rotate_sensitive_key(self, event) -> str | None:
         """Run nifi.sh key rotation if *event* is a secret-changed for our key.
 
-        Returns the new key if rotation was performed, None if the event is
-        unrelated.
+        Returns the new key once nifi.sh has applied it; otherwise None.
+
+        If this pod's nifi.properties has no key yet (e.g. a new pod waiting for
+        its TLS files), nifi.sh has nothing to rotate from. If the current revision
+        is a valid key, the flow may already use it, so the event is deferred:
+        reconcile writes the current key first. Otherwise nothing used it, so the
+        new revision is taken and written as on first boot.
 
         Raises:
-            ExitWithStatusError: on validation failures or pebble errors.
+            ExitWithStatusError(BlockedStatus): If the secret can't be read, the new
+                key is too short, or nifi.sh fails.
         """
         if not isinstance(event, ops.SecretChangedEvent):
             return None
@@ -561,14 +665,37 @@ class NifiK8SOperatorCharm(ops.CharmBase):
             return None
 
         try:
-            content = event.secret.get_content(refresh=True)
-        except (ops.SecretNotFoundError, ops.ModelError) as e:
-            logger.exception("Failed to refresh sensitive-props-key secret: %s", e)
-            raise ExitWithStatusError(constants.MSG_SENSITIVE_KEY_INVALID, ops.BlockedStatus)
+            current_key = NifiPropertiesManager.get_nifi_property(
+                self._container, "nifi.sensitive.props.key"
+            )
+        except ops.pebble.Error as e:
+            logger.warning("Cannot read nifi.properties; deferring the key rotation: %s", e)
+            event.defer()
+            return None
+        if not current_key:
+            try:
+                self._get_sensitive_props_key()
+            except ExitWithStatusError:
+                logger.info("Current sensitive props key was never usable; taking the new one")
+                self._refresh_sensitive_key_secret(event.secret)
+                return None
+            logger.info("No sensitive props key in nifi.properties yet; deferring the rotation")
+            event.defer()
+            return None
 
+        # The tracked revision must always be the key the flow uses, so only take
+        # the new one once nifi.sh has applied it.
+        try:
+            content = event.secret.peek_content()
+        except (ops.SecretNotFoundError, ops.ModelError) as e:
+            logger.exception("Failed to read sensitive-props-key secret: %s", e)
+            raise ExitWithStatusError(constants.MSG_SENSITIVE_KEY_INVALID, ops.BlockedStatus)
         new_key = content.get(constants.SENSITIVE_PROPS_KEY_FIELD, "")
         if len(new_key) < constants.SENSITIVE_PROPS_KEY_MIN_LENGTH:
             raise ExitWithStatusError(constants.MSG_SENSITIVE_KEY_TOO_SHORT, ops.BlockedStatus)
+        if new_key == current_key:
+            self._refresh_sensitive_key_secret(event.secret)
+            return None
 
         try:
             self._container.stop(constants.SERVICE_NAME)
@@ -580,7 +707,27 @@ class NifiK8SOperatorCharm(ops.CharmBase):
         except ops.pebble.Error as e:
             logger.exception("Failed to rotate sensitive props key: %s", e)
             raise ExitWithStatusError(constants.MSG_KEY_ROTATION_FAILED, ops.BlockedStatus)
+        self._refresh_sensitive_key_secret(event.secret)
         return new_key
+
+    @staticmethod
+    def _refresh_sensitive_key_secret(secret: ops.Secret) -> None:
+        """Track the latest revision of the sensitive-props-key secret."""
+        try:
+            secret.get_content(refresh=True)
+        except (ops.SecretNotFoundError, ops.ModelError) as e:
+            logger.exception("Failed to refresh sensitive-props-key secret: %s", e)
+            raise ExitWithStatusError(constants.MSG_SENSITIVE_KEY_INVALID, ops.BlockedStatus)
+
+    def _start_after_rotation(self) -> None:
+        """Start NiFi again when reconcile stops after a key rotation stopped it.
+
+        nifi.sh already wrote the new key to nifi.properties, so NiFi can start as is.
+        """
+        try:
+            self._container.start(constants.SERVICE_NAME)
+        except ops.pebble.Error as e:
+            logger.exception("Failed to start NiFi after key rotation: %s", e)
 
     def _check_pebble_connection(self) -> None:
         """Verify connection to the container; otherwise raise."""
@@ -680,12 +827,15 @@ class NifiK8SOperatorCharm(ops.CharmBase):
             logger.exception("Failed to create storage directories: %s", e)
             raise ExitWithStatusError(constants.MSG_CONFIG_WRITE_FAILED, ops.BlockedStatus)
 
-    def _write_nifi_properties(self, sensitive_props_key: str | None = None) -> bool:
+    def _write_nifi_properties(
+        self, sensitive_props_key: str | None = None, https_host: str = ""
+    ) -> bool:
         """Write nifi.properties to the workload container.
 
         Args:
             sensitive_props_key: Key to render, supplied by the rotation flow.
                 Resolved from disk or the configured secret when not given.
+            https_host: The pod FQDN to serve HTTPS on; empty for HTTP.
 
         Returns True if the file was created or updated, False if unchanged.
         """
@@ -697,6 +847,7 @@ class NifiK8SOperatorCharm(ops.CharmBase):
                 sensitive_props_key=sensitive_props_key,
                 proxy_host=proxy_host,
                 proxy_context_path=proxy_context_path,
+                https_host=https_host,
             )
         except RuntimeError as e:
             logger.exception("Failed to render nifi.properties: %s", e)
@@ -709,8 +860,10 @@ class NifiK8SOperatorCharm(ops.CharmBase):
             logger.exception("Failed to write nifi.properties: %s", e)
             raise ExitWithStatusError(constants.MSG_CONFIG_WRITE_FAILED, ops.BlockedStatus)
 
-    def _write_authorizers_xml(self) -> None:
+    def _write_authorizers_xml(self) -> bool:
         """Write authorizers.xml, with the charm identity as first admin.
+
+        Returns True if its content changed.
 
         Only with the certificates relation. NiFi reads it only once it serves
         HTTPS, and seeds the identity only while its users and authorizations
@@ -719,10 +872,10 @@ class NifiK8SOperatorCharm(ops.CharmBase):
         """
         charm_identity = self._charm_identity()
         if charm_identity is None:
-            return
+            return False
         try:
             rendered = self._renderer.render_authorizers_xml(charm_identity)
-            self._push_if_changed(constants.AUTHORIZERS_XML_PATH, rendered, 0o644)
+            return self._push_if_changed(constants.AUTHORIZERS_XML_PATH, rendered, 0o644)
         except (RuntimeError, ops.pebble.Error) as e:
             logger.exception("Failed to write authorizers.xml: %s", e)
             raise ExitWithStatusError(constants.MSG_CONFIG_WRITE_FAILED, ops.BlockedStatus)
@@ -816,7 +969,7 @@ class NifiK8SOperatorCharm(ops.CharmBase):
             },
         }
 
-    def _add_layer_and_replan(self, restart: bool = False) -> None:
+    def _add_layer_and_replan(self, restart: bool = False, https_host: str = "") -> None:
         """Add the Pebble layer and replan services.
 
         The service starts automatically after replanning as startup is enabled.
@@ -825,11 +978,14 @@ class NifiK8SOperatorCharm(ops.CharmBase):
             restart: If True, restart the service instead of replanning to avoid
                 a double-restart (replan restarts a running service when the plan
                 changes; an explicit restart on top would start it a second time).
+            https_host: The pod FQDN when NiFi serves HTTPS (see `_pebble_layer`).
 
         Raises:
             ExitWithStatusError: If replanning or restarting fails.
         """
-        self._container.add_layer(constants.SERVICE_NAME, self._pebble_layer(), combine=True)
+        self._container.add_layer(
+            constants.SERVICE_NAME, self._pebble_layer(https_host), combine=True
+        )
         try:
             if restart:
                 self._container.restart(constants.SERVICE_NAME)
@@ -840,7 +996,7 @@ class NifiK8SOperatorCharm(ops.CharmBase):
             raise ExitWithStatusError(constants.MSG_SERVICE_START_FAILED, ops.BlockedStatus)
 
     def _check_nifi_ready(self) -> None:
-        """Verify NiFi HTTP endpoint is UP; raise if still starting."""
+        """Verify NiFi's ready check is up; raise if NiFi is still starting."""
         check = self._container.get_checks(constants.READY_CHECK_NAME).get(
             constants.READY_CHECK_NAME
         )
@@ -853,43 +1009,70 @@ class NifiK8SOperatorCharm(ops.CharmBase):
         All events funnel through here. The reconcile inspects the current
         world state and converges to the correct unit status:
 
-        1. Open the web port and publish the ingress requirements. These don't
-           need the workload, so a stopped NiFi doesn't hold back ingress.
+        1. Open the web port and publish the ingress requirements for what NiFi
+           serves now. These don't need the workload, so a stopped NiFi doesn't
+           hold back ingress.
         2. Verify container connectivity.
-        3. If secret-changed for our key, rotate the key via nifi.sh.
-        4. Check git-registry and ingress relation readiness.
-        5. Ensure storage directories exist.
-        6. Render and push authorizers.xml (with the certificates relation),
-           nifi.properties and state-management.xml.
-        7. Apply pebble layer and (re)start the service as needed.
-        8. Wait for NiFi to become ready.
-        9. Configure or clean up the flow registry client via REST API.
-        10. Check and write TLS certificates, once issued. This runs last because NiFi
-           doesn't use them yet, so a pending certificate must not hold back
-           the HTTP setup above. As a result, the files are written only once
-           NiFi is ready.
+        3. If secret-changed for our key, rotate the key via nifi.sh. It stops
+           NiFi, so if a later step stops reconcile, NiFi is started again if
+           it was running.
+        4. Check and write the TLS files, and decide HTTP or HTTPS. Once NiFi
+           serves HTTPS, stop here until this unit's files are written. This
+           comes before the relation checks, so a renewal is never held back.
+        5. Check git-registry and ingress relation readiness.
+        6. Ensure storage directories exist.
+        7. Render and push authorizers.xml (with the certificates relation),
+           state-management.xml and nifi.properties.
+        8. Apply pebble layer and (re)start the service as needed. On HTTPS,
+           record that HTTPS is enabled. Publish the ingress requirements again
+           for what NiFi now serves.
+        9. Wait for NiFi to become ready. Over HTTPS, check NiFi sees the charm
+           as its admin.
+        10. Configure or clean up the flow registry client via REST API.
+        11. On HTTP with the certificates relation, report the TLS status: Waiting
+            for the certificates, or Blocked. This comes last, so a TLS problem
+            doesn't hold back HTTP.
         """
+        new_key = None
+        was_running = False
         try:
-            self._open_port_and_publish_ingress()
+            self._open_port_and_publish_ingress(self._serving_https())
             self._check_pebble_connection()
+            was_running = self._service_is_running()
             new_key = self._rotate_sensitive_key(event)
+            https, tls_status = self._decide_https()
             self._check_git_registry()
             self._check_ingress()
             self._ensure_storage_dirs()
-            was_running = self._service_is_running()
-            self._write_authorizers_xml()
-            config_changed = self._write_nifi_properties(new_key)
+            https_host = socket.getfqdn() if https else ""
+            authorizers_changed = self._write_authorizers_xml()
             self._write_state_management_xml()
+            # Written last: if a write after it failed, the next hook would see no
+            # change and never restart NiFi.
+            config_changed = self._write_nifi_properties(new_key, https_host)
 
             # Restart when config drifted on a running service, or after rotation
             # (NiFi was stopped by the toolkit command and must be brought back).
+            # NiFi reads authorizers.xml only over HTTPS.
+            changed = config_changed or (https and authorizers_changed)
             self._add_layer_and_replan(
-                restart=(config_changed and was_running) or new_key is not None
+                restart=(changed and was_running) or new_key is not None,
+                https_host=https_host,
             )
+            if https:
+                self._mark_tls_enabled()
+            self._open_port_and_publish_ingress(https)
             self._check_nifi_ready()
-            self._reconcile_git_registry()
-            self._reconcile_tls()
+
+            client = self._nifi_api_client(https)
+            if https:
+                self._check_charm_identity(client)
+            self._reconcile_git_registry(client)
+            if tls_status:
+                raise tls_status
         except ExitWithStatusError as e:
+            if new_key is not None and was_running:
+                self._start_after_rotation()
             self.unit.status = e.status
             return
 

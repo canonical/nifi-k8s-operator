@@ -812,6 +812,19 @@ class TestIngressRequirements:
         assert out.unit_status == ops.MaintenanceStatus(constants.MSG_PEBBLE_NOT_READY)
         assert json.loads(relation.local_app_data["port"]) == constants.NIFI_PORT
 
+    def test_waits_for_the_unit_address(self, context, container):
+        """In early hooks Juju may not have an address yet; nothing is published then."""
+        relation = make_ingress_relation()
+        state = dataclasses.replace(
+            _state_with_secret_and_relations(container, [relation]),
+            leader=True,
+            networks={ops.testing.Network(constants.INGRESS_RELATION, bind_addresses=[])},
+        )
+        out = context.run(context.on.update_status(), state)
+        assert out.opened_ports == {ops.testing.TCPPort(constants.NIFI_PORT)}
+        assert "port" not in out.get_relation(relation.id).local_app_data
+        assert "ip" not in out.get_relation(relation.id).local_unit_data
+
 
 def _event_args(event: str, relation: ops.testing.Relation) -> dict:
     return {"relation": relation, "remote_unit": 0} if event == "relation_changed" else {}

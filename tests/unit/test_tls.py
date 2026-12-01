@@ -701,10 +701,12 @@ class TestIssuedCertificateChecks:
         ):
             return context.run(context.on.update_status(), _state(container))
 
-    @pytest.mark.parametrize("which", ["server", "identity"])
-    def test_no_client_auth_goes_blocked(self, context, container, client_dir, which):
+    @pytest.mark.parametrize(("which", "name"), [("server", "server"), ("identity", "charm")])
+    def test_no_client_auth_goes_blocked(self, context, container, client_dir, which, name):
         out = self._run(context, container, **{which: {"usages": [_SERVER_AUTH]}})
-        assert out.unit_status == ops.BlockedStatus(constants.MSG_TLS_NO_CLIENT_AUTH)
+        assert out.unit_status == ops.BlockedStatus(
+            constants.MSG_TLS_NO_CLIENT_AUTH.format(which=name)
+        )
         assert not _workload_file(out, context, constants.TLS_CERT_PATH).exists()
         assert not client_dir.exists()
 

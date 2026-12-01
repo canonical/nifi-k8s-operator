@@ -221,8 +221,13 @@ class NifiK8SOperatorCharm(ops.CharmBase):
 
         The port is opened first: the library tells the provider whether it is open.
         Only the leader writes the port and scheme; every unit writes its address.
+        In early hooks Juju may not have an address for the unit yet; a later
+        hook publishes then.
         """
         self.unit.set_ports(constants.NIFI_PORT)
+        binding = self.model.get_binding(constants.INGRESS_RELATION)
+        if binding is None or binding.network.bind_address is None:
+            return
         self.ingress.provide_ingress_requirements(scheme="http", port=constants.NIFI_PORT)
 
     def _check_ingress(self) -> None:
@@ -484,9 +489,11 @@ class NifiK8SOperatorCharm(ops.CharmBase):
                 provider changed the charm certificate's subject (NiFi would see a
                 different name from the seeded admin, and refuse every API call).
         """
-        for issued in (server_cert, identity_cert):
+        for which, issued in (("server", server_cert), ("charm", identity_cert)):
             if issued and not _allows_client_auth(issued.certificate):
-                raise ExitWithStatusError(constants.MSG_TLS_NO_CLIENT_AUTH, ops.BlockedStatus)
+                raise ExitWithStatusError(
+                    constants.MSG_TLS_NO_CLIENT_AUTH.format(which=which), ops.BlockedStatus
+                )
         if identity_cert and not _subject_is_common_name(
             identity_cert.certificate, identity_request.common_name
         ):

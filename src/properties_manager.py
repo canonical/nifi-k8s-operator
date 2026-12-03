@@ -61,6 +61,7 @@ class NifiPropertiesManager:
             "tls_cert_path": constants.TLS_CERT_PATH,
             "tls_key_path": constants.TLS_KEY_PATH,
             "tls_ca_path": constants.TLS_CA_PATH,
+            "tls_reload_interval": constants.TLS_RELOAD_INTERVAL,
             "authorizers_xml_path": constants.AUTHORIZERS_XML_PATH,
         }
         try:

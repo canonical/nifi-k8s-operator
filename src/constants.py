@@ -40,6 +40,10 @@ TLS_COMMON_NAME_MAX_LENGTH = 64
 NIFI_HTTP_HOST = "0.0.0.0"
 NIFI_PORT = 8080
 NIFI_HTTPS_PORT = 8443
+# Seconds between NiFi's checks for changed certificate files.
+TLS_RELOAD_INTERVAL = 10
+# Seconds NiFi gets to reload changed certificate files: two of its checks.
+TLS_RELOAD_WAIT = 2 * TLS_RELOAD_INTERVAL
 
 # Juju storage mount paths (defined in charmcraft.yaml). Absolute /var/lib/nifi
 # paths, matching the rock's default repository locations, so the storage mounts
@@ -86,8 +90,10 @@ MSG_CONFIG_WRITE_FAILED = "Failed to write NiFi configuration"
 MSG_TLS_WAITING = "Waiting for TLS certificates"
 MSG_TLS_DENIED = "TLS certificate request denied: {reason}"
 MSG_TLS_WRITE_FAILED = "Failed to write TLS certificate files"
+MSG_TLS_READ_FAILED = "Failed to read TLS certificate from workload; will retry"
 MSG_TLS_CANNOT_DISABLE = "TLS can't be disabled once enabled; relate a TLS provider"
 MSG_TLS_NO_CLIENT_AUTH = "TLS {which} certificate does not allow client authentication"
+MSG_TLS_INVALID_CERTIFICATE = "TLS provider sent a certificate that can't be read"
 MSG_TLS_SUBJECT_CHANGED = (
     "TLS provider changed the charm certificate's subject; use a provider that keeps it"
 )

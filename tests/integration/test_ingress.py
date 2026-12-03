@@ -5,7 +5,6 @@
 
 import json
 import pathlib
-import sys
 import time
 import urllib.error
 import urllib.parse
@@ -13,11 +12,9 @@ import urllib.request
 
 import jubilant
 import pytest
-from conftest import APP_NAME, NIFI_IMAGE, UNIT, make_sensitive_key
+from conftest import APP_NAME, NIFI_IMAGE, UNIT, make_sensitive_key, temp_model_juju
 
 import constants
-
-MODEL_CONFIG = {"update-status-hook-interval": "10s"}
 
 TRAEFIK = "traefik-k8s"
 TRAEFIK_CHANNEL = "latest/stable"
@@ -29,19 +26,8 @@ ROUTE_READY_TIMEOUT = 300
 
 @pytest.fixture(scope="module")
 def juju(request: pytest.FixtureRequest):
-    """Own model for this module, overriding the shared conftest fixture.
-
-    Always a temporary model: the conftest fixture reuses a single named model
-    when JUJU_MODEL is set, and this module deploys the same application as
-    tests/integration/test_charm.py, so the two cannot share one.
-    """
-    with jubilant.temp_model(config=MODEL_CONFIG) as j:
-        j.wait_timeout = 20 * 60
-        yield j
-
-        if request.session.testsfailed:
-            time.sleep(0.5)
-            print(j.debug_log(limit=1000), end="", file=sys.stderr)
+    """Own model for this module: it deploys the same application as test_charm.py."""
+    yield from temp_model_juju(request)
 
 
 @pytest.fixture(scope="module")

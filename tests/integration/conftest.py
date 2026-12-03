@@ -25,31 +25,42 @@ NIFI_IMAGE = _charmcraft["resources"]["nifi-image"]["upstream-source"]
 UNIT = f"{APP_NAME}/0"
 
 
-@pytest.fixture(scope="module")
-def juju(request: pytest.FixtureRequest):
-    """Create a temporary Juju model for running tests."""
-    if "JUJU_MODEL" in os.environ:
-        j = jubilant.Juju(wait_timeout=20 * 60)
-        j.add_model(
-            os.environ["JUJU_MODEL"],
-            config={"update-status-hook-interval": "10s"},
-        )
-        yield j
+MODEL_CONFIG = {"update-status-hook-interval": "10s"}
 
-        if request.session.testsfailed:
-            time.sleep(0.5)
-            log = j.debug_log(limit=1000)
-            print(log, end="", file=sys.stderr)
-        return
 
-    with jubilant.temp_model(config={"update-status-hook-interval": "10s"}) as j:
+def _print_debug_log_on_failure(request: pytest.FixtureRequest, j: jubilant.Juju) -> None:
+    if request.session.testsfailed:
+        time.sleep(0.5)
+        print(j.debug_log(limit=1000), end="", file=sys.stderr)
+
+
+def temp_model_juju(request: pytest.FixtureRequest):
+    """Yield a Juju client on a new temporary model, removed afterwards.
+
+    For modules that need their own model even when JUJU_MODEL is set, because
+    they deploy the same application as another module:
+
+        @pytest.fixture(scope="module")
+        def juju(request):
+            yield from temp_model_juju(request)
+    """
+    with jubilant.temp_model(config=MODEL_CONFIG) as j:
         j.wait_timeout = 20 * 60
         yield j
+        _print_debug_log_on_failure(request, j)
 
-        if request.session.testsfailed:
-            time.sleep(0.5)
-            log = j.debug_log(limit=1000)
-            print(log, end="", file=sys.stderr)
+
+@pytest.fixture(scope="module")
+def juju(request: pytest.FixtureRequest):
+    """Create a temporary Juju model for running tests, or use JUJU_MODEL if set."""
+    if "JUJU_MODEL" not in os.environ:
+        yield from temp_model_juju(request)
+        return
+
+    j = jubilant.Juju(wait_timeout=20 * 60)
+    j.add_model(os.environ["JUJU_MODEL"], config=MODEL_CONFIG)
+    yield j
+    _print_debug_log_on_failure(request, j)
 
 
 @pytest.fixture(scope="module")

@@ -71,6 +71,21 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def serves_certificate(host: str, port: int, certificate: bytes) -> bool:
+    """Whether the server at host:port presents this certificate (DER) when connecting.
+
+    Only compares the certificate; it isn't verified.
+
+    Raises:
+        NifiConnectionError: If the server can't be reached or the handshake fails.
+    """
+    try:
+        served = ssl.get_server_certificate((host, port), timeout=10)
+    except OSError as e:
+        raise NifiConnectionError(f"Cannot read the certificate NiFi serves: {e}") from e
+    return ssl.PEM_cert_to_DER_cert(served) == certificate
+
+
 class NifiRestClient:
     """Thin client for the NiFi API calls the charm makes.
 

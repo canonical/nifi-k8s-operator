@@ -55,6 +55,11 @@ jobs:
     timeout-minutes: 60
 
     steps:
+      # Each NiFi unit reserves 50G on the node's local storage, and the TLS
+      # tests run two units at once.
+      - name: Maximise GH runner space
+        uses: jlumbroso/free-disk-space@v1.3.1
+
       - name: Checkout
         uses: actions/checkout@v5
 

@@ -29,6 +29,8 @@ TLS_CA_PATH = f"{TLS_DIR}/ca.pem"
 # The charm's own client certificate stays in the charm container, never in
 # the workload. The directory is next to the charm code, under the unit's agent dir.
 CLIENT_TLS_DIR_NAME = "nifi-client-tls"
+# App secret whose existence records that NiFi is switched to HTTPS.
+TLS_ENABLED_SECRET_LABEL = "tls-enabled"
 # Records which certificates relation the TLS files were written from.
 TLS_RELATION_ID_FILE = "relation-id"
 
@@ -84,6 +86,7 @@ MSG_CONFIG_WRITE_FAILED = "Failed to write NiFi configuration"
 MSG_TLS_WAITING = "Waiting for TLS certificates"
 MSG_TLS_DENIED = "TLS certificate request denied: {reason}"
 MSG_TLS_WRITE_FAILED = "Failed to write TLS certificate files"
+MSG_TLS_CANNOT_DISABLE = "TLS can't be disabled once enabled; relate a TLS provider"
 MSG_TLS_NO_CLIENT_AUTH = "TLS {which} certificate does not allow client authentication"
 MSG_TLS_SUBJECT_CHANGED = (
     "TLS provider changed the charm certificate's subject; use a provider that keeps it"
@@ -95,6 +98,7 @@ MSG_GIT_REGISTRY_NOT_READY = "Waiting for git-registry relation data"
 MSG_INGRESS_NOT_READY = "Waiting for ingress URL"
 MSG_GIT_REGISTRY_API_ERROR = "Failed to configure NiFi flow registry client"
 MSG_NIFI_API_AUTH_FAILED = "Cannot authenticate to NiFi API"
+MSG_NIFI_API_ERROR = "NiFi API call failed; see juju debug-log"
 MSG_GIT_REGISTRY_SSH_UNSUPPORTED = (
     "NiFi flow registry does not support SSH auth; "
     "reconfigure git-integrator with credentials (personal access token)"

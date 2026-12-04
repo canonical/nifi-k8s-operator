@@ -720,6 +720,20 @@ class TestSensitivePropsKeyRotation:
         properties = (root / constants.NIFI_PROPERTIES_PATH.lstrip("/")).read_text()
         assert f"nifi.sensitive.props.key={SENSITIVE_KEY_VALUE}" in properties
 
+    def test_short_key_fixed_with_another_short_key_goes_blocked(self, context, container):
+        secret = ops.testing.Secret(
+            tracked_content={constants.SENSITIVE_PROPS_KEY_FIELD: "short"},
+            latest_content={constants.SENSITIVE_PROPS_KEY_FIELD: "still-short"},
+        )
+        state = ops.testing.State(
+            containers=[container],
+            secrets={secret},
+            config={constants.SENSITIVE_PROPS_KEY_CONFIG: secret.id},
+        )
+        out = context.run(context.on.secret_changed(secret), state)
+        assert out.unit_status == ops.BlockedStatus(constants.MSG_SENSITIVE_KEY_TOO_SHORT)
+        assert not context.exec_history
+
     def test_short_key_on_a_running_pod_keeps_tracking_the_flows_key(
         self, context, rotation_container_factory
     ):

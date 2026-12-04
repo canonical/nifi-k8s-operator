@@ -34,7 +34,7 @@ nifi.security.truststoreType=PEM
 nifi.security.truststorePasswd=
 nifi.security.truststore.certificate={{ tls_ca_path }}
 nifi.security.autoreload.enabled=true
-nifi.security.autoreload.interval=10 secs
+nifi.security.autoreload.interval={{ tls_reload_interval }} secs
 nifi.remote.input.secure=true
 
 # Remove the library's random ID (OID.2.5.4.45) from certificate names, so an

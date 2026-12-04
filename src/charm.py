@@ -8,6 +8,8 @@ import ipaddress
 import logging
 import os
 import socket
+import ssl
+import time
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -19,10 +21,12 @@ from charmlibs.interfaces.tls_certificates import (
     Mode,
     PrivateKey,
     ProviderCertificate,
+    TLSCertificatesError,
     TLSCertificatesRequiresV4,
 )
 from charms.traefik_k8s.v2.ingress import IngressPerAppRequirer
 from cryptography import x509
+from cryptography.hazmat.primitives import serialization
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 import constants
@@ -32,6 +36,7 @@ from nifi_rest_client import (
     NifiClientError,
     NifiConnectionError,
     NifiRestClient,
+    serves_certificate,
 )
 from properties_manager import NifiPropertiesManager
 
@@ -118,6 +123,10 @@ class NifiK8SOperatorCharm(ops.CharmBase):
 
         for event in [
             self.on[constants.CONTAINER_NAME].pebble_ready,
+            # NiFi's ready check fails while NiFi starts and recovers once it's up,
+            # so the steps that wait for it run straight away instead of on the
+            # next update-status.
+            self.on[constants.CONTAINER_NAME].pebble_check_recovered,
             self.on.start,
             self.on.config_changed,
             self.on.update_status,
@@ -436,9 +445,8 @@ class NifiK8SOperatorCharm(ops.CharmBase):
 
         Renewals keep the same file names, so NiFi can reload them in place.
         """
-        # TODO: the three files are pushed one by one, so NiFi may briefly read a
-        # new key next to the old certificate (e.g. after the relation is re-added).
-        # Write the certificate and key together so it never sees a mismatched pair.
+        # If NiFi reloads between these writes, the next write makes it reload
+        # again; `_ensure_served_certificate` restarts NiFi if it never reloads.
         try:
             self._push_if_changed(constants.TLS_KEY_PATH, f"{key}\n", 0o600)
             self._push_if_changed(
@@ -487,9 +495,12 @@ class NifiK8SOperatorCharm(ops.CharmBase):
         after the relation is added again, possibly with another provider, the
         unit waits until the new certificates are written.
         """
-        marker = self._client_tls_dir() / constants.TLS_RELATION_ID_FILE
+        directory = self._client_tls_dir()
+        marker = directory / constants.TLS_RELATION_ID_FILE
+        workload_files = (constants.TLS_CERT_PATH, constants.TLS_KEY_PATH, constants.TLS_CA_PATH)
         return (
-            self._container.exists(constants.TLS_CERT_PATH)
+            all(self._container.exists(path) for path in workload_files)
+            and all((directory / name).exists() for name in ("cert.pem", "key.pem", "ca.pem"))
             and marker.exists()
             and marker.read_text() == str(relation.id)
         )
@@ -527,8 +538,8 @@ class NifiK8SOperatorCharm(ops.CharmBase):
 
         Raises:
             ExitWithStatusError(BlockedStatus): If the names can't fit a certificate,
-                the provider denied a request, or an issued certificate fails
-                `_check_issued_certificates`.
+                the provider denied a request, sent a certificate that can't be read,
+                or an issued certificate fails `_check_issued_certificates`.
         """
         server_request = self._server_certificate_request()
         identity_request = self._charm_identity_request()
@@ -541,8 +552,14 @@ class NifiK8SOperatorCharm(ops.CharmBase):
                     constants.MSG_TLS_DENIED.format(reason=reason), ops.BlockedStatus
                 )
 
-        server_cert, server_key = self.certificates.get_assigned_certificate(server_request)
-        identity_cert, identity_key = self.certificates.get_assigned_certificate(identity_request)
+        try:
+            server_cert, server_key = self.certificates.get_assigned_certificate(server_request)
+            identity_cert, identity_key = self.certificates.get_assigned_certificate(
+                identity_request
+            )
+        except TLSCertificatesError as e:
+            logger.error("Cannot read the certificates from the TLS provider: %s", e)
+            raise ExitWithStatusError(constants.MSG_TLS_INVALID_CERTIFICATE, ops.BlockedStatus)
         self._check_issued_certificates(server_cert, identity_cert, identity_request)
 
         if server_cert and server_key:
@@ -855,6 +872,11 @@ class NifiK8SOperatorCharm(ops.CharmBase):
 
         # 0600: it holds the sensitive properties key.
         try:
+            # nifi.sh rewrites the file with a final newline; that alone isn't a change.
+            if self._container.exists(constants.NIFI_PROPERTIES_PATH):
+                current = self._container.pull(constants.NIFI_PROPERTIES_PATH).read()
+                if current.rstrip("\n") == rendered.rstrip("\n"):
+                    rendered = current
             return self._push_if_changed(constants.NIFI_PROPERTIES_PATH, rendered, 0o600)
         except ops.pebble.Error as e:
             logger.exception("Failed to write nifi.properties: %s", e)
@@ -1003,6 +1025,51 @@ class NifiK8SOperatorCharm(ops.CharmBase):
         if not (check and check.status == ops.pebble.CheckStatus.UP):
             raise ExitWithStatusError(constants.MSG_NIFI_STARTING, ops.MaintenanceStatus)
 
+    def _ensure_served_certificate(self) -> None:
+        """Make sure NiFi serves the certificate on disk, restarting it if not.
+
+        NiFi reloads its certificate files when they change, but misses a change
+        made while it is starting and keeps serving the old certificate. A recent
+        change is first given time to reload.
+
+        Raises:
+            ExitWithStatusError(MaintenanceStatus): If the certificate can't be read,
+                NiFi isn't answering, or NiFi was restarted to load the certificate.
+            ExitWithStatusError(BlockedStatus): If the restart fails.
+        """
+        try:
+            pem = self._container.pull(constants.TLS_CERT_PATH).read()
+            changed_at = self._container.list_files(constants.TLS_CERT_PATH)[0].last_modified
+        except ops.pebble.Error as e:
+            logger.warning("Cannot read NiFi's certificate: %s", e)
+            raise ExitWithStatusError(constants.MSG_TLS_READ_FAILED, ops.MaintenanceStatus)
+        certificate = x509.load_pem_x509_certificate(pem.encode())
+        der = certificate.public_bytes(serialization.Encoding.DER)
+        deadline = changed_at.timestamp() + constants.TLS_RELOAD_WAIT
+        while True:
+            try:
+                if serves_certificate(socket.getfqdn(), constants.NIFI_HTTPS_PORT, der):
+                    return
+            except NifiConnectionError as e:
+                # A handshake can fail while NiFi is between reloads; a refused
+                # connection means NiFi is still starting.
+                if not isinstance(e.__cause__, ssl.SSLError) or time.time() >= deadline:
+                    logger.warning("NiFi isn't answering over HTTPS: %s", e)
+                    raise ExitWithStatusError(
+                        constants.MSG_NIFI_STARTING, ops.MaintenanceStatus
+                    ) from e
+            if time.time() >= deadline:
+                break
+            time.sleep(1)
+
+        logger.warning("NiFi still serves an older certificate; restarting it")
+        try:
+            self._container.restart(constants.SERVICE_NAME)
+        except ops.pebble.Error as e:
+            logger.exception("Failed to restart NiFi: %s", e)
+            raise ExitWithStatusError(constants.MSG_SERVICE_START_FAILED, ops.BlockedStatus)
+        raise ExitWithStatusError(constants.MSG_NIFI_STARTING, ops.MaintenanceStatus)
+
     def _reconcile(self, event) -> None:
         """Idempotent reconcile handler for all charm events.
 
@@ -1026,8 +1093,8 @@ class NifiK8SOperatorCharm(ops.CharmBase):
         8. Apply pebble layer and (re)start the service as needed. On HTTPS,
            record that HTTPS is enabled. Publish the ingress requirements again
            for what NiFi now serves.
-        9. Wait for NiFi to become ready. Over HTTPS, check NiFi sees the charm
-           as its admin.
+        9. Wait for NiFi to become ready. Over HTTPS, check NiFi serves the
+           certificate on disk, and sees the charm as its admin.
         10. Configure or clean up the flow registry client via REST API.
         11. On HTTP with the certificates relation, report the TLS status: Waiting
             for the certificates, or Blocked. This comes last, so a TLS problem
@@ -1066,6 +1133,7 @@ class NifiK8SOperatorCharm(ops.CharmBase):
 
             client = self._nifi_api_client(https)
             if https:
+                self._ensure_served_certificate()
                 self._check_charm_identity(client)
             self._reconcile_git_registry(client)
             if tls_status:

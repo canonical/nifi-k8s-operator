@@ -34,6 +34,7 @@ from nifi_rest_client import (
     NifiConnectionError,
     NifiRestClient,
     _is_tls_failure,
+    serves_certificate,
 )
 
 API = "/nifi-api/controller/registry-clients"
@@ -714,3 +715,23 @@ class TestHttps:
     def test_only_tls_check_failures_need_the_operator(self, error, is_tls_failure):
         # A connection dropped mid-handshake (NiFi restarting) is retried instead.
         assert _is_tls_failure(error) is is_tls_failure
+
+
+class TestServesCertificate:
+    def test_compares_the_certificate_nifi_serves(self, pki):
+        # NiFi asks for a client certificate but doesn't require one.
+        context = pki.server_context()
+        context.verify_mode = ssl.CERT_OPTIONAL
+        with _serve(NifiTestServer(), context) as api:
+            url = urlsplit(api.url)
+            served = pki.server.public_bytes(serialization.Encoding.DER)
+            other = pki.ca.public_bytes(serialization.Encoding.DER)
+            assert serves_certificate(url.hostname, url.port, served)
+            assert not serves_certificate(url.hostname, url.port, other)
+
+    def test_unreachable_nifi(self):
+        with socket.socket() as sock:
+            sock.bind(("localhost", 0))
+            port = sock.getsockname()[1]
+        with pytest.raises(NifiConnectionError):
+            serves_certificate("localhost", port, b"")

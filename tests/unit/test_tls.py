@@ -9,7 +9,9 @@ import json
 import pathlib
 import re
 import shutil
+import ssl
 import stat
+import time
 import xml.etree.ElementTree as ET
 from unittest.mock import patch
 
@@ -429,6 +431,18 @@ class TestKeepFiles:
             out = context.run(context.on.update_status(), _state(mounted, tls_relation=new))
         assert out.unit_status == ops.ActiveStatus()
 
+    @pytest.mark.parametrize("missing", ["workload key.pem", "workload ca.pem", "charm ca.pem"])
+    def test_missing_file_while_renewal_pending_waits(
+        self, context, container, client_dir, tmp_path, missing
+    ):
+        relation = ops.testing.Relation(constants.CERTIFICATES_RELATION)
+        mounted = _container_with_written_tls(context, container, tmp_path, relation)
+        where, name = missing.split()
+        (tmp_path / "tls" if where == "workload" else client_dir).joinpath(name).unlink()
+        with patch.object(TLSCertificatesRequiresV4, "get_assigned_certificate", _assigned(set())):
+            out = context.run(context.on.update_status(), _state(mounted, tls_relation=relation))
+        assert out.unit_status == ops.WaitingStatus(constants.MSG_TLS_WAITING)
+
     def test_relation_removed_keeps_files(self, context, container, client_dir, tmp_path):
         relation = ops.testing.Relation(constants.CERTIFICATES_RELATION)
         mounted = _container_with_written_tls(context, container, tmp_path, relation)
@@ -436,6 +450,32 @@ class TestKeepFiles:
         assert out.unit_status == ops.ActiveStatus()
         assert (tmp_path / "tls" / "cert.pem").exists()
         assert (client_dir / "cert.pem").exists()
+
+
+class TestInvalidProviderCertificate:
+    def test_unreadable_certificate_goes_blocked(self, context, container, client_dir):
+        relation = ops.testing.Relation(constants.CERTIFICATES_RELATION)
+        # The first relation hook sends this unit's requests.
+        out = context.run(
+            context.on.relation_changed(relation, remote_unit=0),
+            _state(container, tls_relation=relation),
+        )
+        sent = out.get_relation(relation.id)
+        requests = json.loads(sent.local_unit_data["certificate_signing_requests"])
+        garbled = [
+            {
+                "certificate": "not a certificate",
+                "certificate_signing_request": r["certificate_signing_request"],
+                "ca": "not a certificate",
+                "chain": ["not a certificate"],
+            }
+            for r in requests
+        ]
+        answered = dataclasses.replace(sent, remote_app_data={"certificates": json.dumps(garbled)})
+        out = context.run(
+            context.on.update_status(), dataclasses.replace(out, relations={answered})
+        )
+        assert out.unit_status == ops.BlockedStatus(constants.MSG_TLS_INVALID_CERTIFICATE)
 
 
 _INTERMEDIATE_KEY = generate_private_key()
@@ -981,27 +1021,93 @@ class TestRenewalNotHeldBack:
         assert (client_dir / "cert.pem").exists()
 
 
+def _running_with_conf_from(out, context, container, tmp_path) -> ops.testing.Container:
+    """A running NiFi whose conf dir and plan are what an earlier run left."""
+    return dataclasses.replace(
+        _with_conf_from(out, context, container, tmp_path),
+        layers=out.get_container(constants.CONTAINER_NAME).layers,
+        service_statuses={constants.SERVICE_NAME: ops.pebble.ServiceStatus.ACTIVE},
+    )
+
+
+def _renewed(_self, request):
+    """Fake get_assigned_certificate: a new certificate for every request, like a renewal."""
+    csr = request.generate_csr(_UNIT_KEY)
+    cert = generate_certificate(csr, _CA, _CA_KEY, datetime.timedelta(days=2))
+    issued = ProviderCertificate(
+        relation_id=1, certificate=cert, certificate_signing_request=csr, ca=_CA, chain=[cert, _CA]
+    )
+    return issued, _UNIT_KEY
+
+
 class TestRestarts:
-    """NiFi reads authorizers.xml only over HTTPS, so only then does a change restart it."""
+    def test_switch_restarts_nifi_once(self, context, container, client_dir, tmp_path):
+        relation = ops.testing.Relation(constants.CERTIFICATES_RELATION)
+        with patch.object(TLSCertificatesRequiresV4, "get_assigned_certificate", _NONE_ISSUED):
+            first = context.run(
+                context.on.update_status(), _state(container, tls_relation=relation)
+            )
+        running = _running_with_conf_from(first, context, container, tmp_path)
+        with (
+            patch.object(TLSCertificatesRequiresV4, "get_assigned_certificate", _BOTH_ISSUED),
+            patch.object(ops.Container, "restart") as restart,
+        ):
+            out = context.run(context.on.update_status(), _state(running, tls_relation=relation))
+        assert out.unit_status == ops.ActiveStatus()
+        assert restart.call_count == 1
+
+    def test_renewal_does_not_restart_nifi(self, context, container, client_dir, tmp_path):
+        """NiFi reloads renewed certificate files by itself."""
+        relation = ops.testing.Relation(constants.CERTIFICATES_RELATION)
+        with patch.object(TLSCertificatesRequiresV4, "get_assigned_certificate", _BOTH_ISSUED):
+            first = context.run(
+                context.on.update_status(), _state(container, tls_relation=relation)
+            )
+        running = _running_with_conf_from(first, context, container, tmp_path)
+        cert = tmp_path / "conf" / "tls" / "cert.pem"
+        before = cert.read_text()
+        with (
+            patch.object(TLSCertificatesRequiresV4, "get_assigned_certificate", _renewed),
+            patch.object(ops.Container, "restart") as restart,
+        ):
+            out = context.run(context.on.update_status(), _state(running, tls_relation=relation))
+        assert out.unit_status == ops.ActiveStatus()
+        assert cert.read_text() != before
+        restart.assert_not_called()
 
     @pytest.mark.parametrize(
         ("issued", "restarts"),
         [(_BOTH_ISSUED, True), (_NONE_ISSUED, False)],
         ids=["https", "http"],
     )
-    def test_authorizers_change(self, context, container, client_dir, issued, restarts):
-        running = dataclasses.replace(
-            container, service_statuses={constants.SERVICE_NAME: ops.pebble.ServiceStatus.ACTIVE}
-        )
+    def test_authorizers_change(self, context, container, client_dir, tmp_path, issued, restarts):
+        """NiFi reads authorizers.xml only over HTTPS, so only then does a change restart it."""
+        relation = ops.testing.Relation(constants.CERTIFICATES_RELATION)
+        with patch.object(TLSCertificatesRequiresV4, "get_assigned_certificate", issued):
+            first = context.run(
+                context.on.update_status(), _state(container, tls_relation=relation)
+            )
+        running = _running_with_conf_from(first, context, container, tmp_path)
+        (tmp_path / "conf" / "authorizers.xml").write_text("<authorizers/>")
         with (
             patch.object(TLSCertificatesRequiresV4, "get_assigned_certificate", issued),
-            patch.object(NifiK8SOperatorCharm, "_write_authorizers_xml", return_value=True),
-            patch.object(NifiK8SOperatorCharm, "_write_nifi_properties", return_value=False),
-            patch.object(NifiK8SOperatorCharm, "_service_is_running", return_value=True),
             patch.object(ops.Container, "restart") as restart,
         ):
-            context.run(context.on.update_status(), _state(running))
+            context.run(context.on.update_status(), _state(running, tls_relation=relation))
         assert restart.called is restarts
+
+    def test_trailing_newline_from_nifi_sh_does_not_restart_nifi(
+        self, context, container, client_dir, tmp_path
+    ):
+        """nifi.sh rewrites nifi.properties with a final newline when it rotates the key."""
+        first = context.run(context.on.update_status(), _state(container, tls_relation=False))
+        running = _running_with_conf_from(first, context, container, tmp_path)
+        properties = tmp_path / "conf" / "nifi.properties"
+        properties.write_text(properties.read_text() + "\n")
+        with patch.object(ops.Container, "restart") as restart:
+            out = context.run(context.on.update_status(), _state(running, tls_relation=False))
+        assert out.unit_status == ops.ActiveStatus()
+        restart.assert_not_called()
 
     @patch.object(TLSCertificatesRequiresV4, "get_assigned_certificate", _BOTH_ISSUED)
     def test_switch_restarts_nifi_even_if_recording_it_fails(self, context, container, client_dir):
@@ -1013,6 +1119,136 @@ class TestRestarts:
         ):
             context.run(context.on.update_status(), _state(container, leader=True))
         assert restart.called
+
+
+@patch.object(TLSCertificatesRequiresV4, "get_assigned_certificate", _BOTH_ISSUED)
+class TestServedCertificate:
+    """NiFi misses a certificate change made while it starts; the charm restarts it then."""
+
+    def test_restarts_nifi_still_serving_an_older_certificate(
+        self, context, container, client_dir
+    ):
+        """The file changed long ago, so NiFi missed it: restart without waiting."""
+        later = time.time() + constants.TLS_RELOAD_WAIT + 60
+        with (
+            patch("charm.serves_certificate", return_value=False),
+            patch("charm.time.time", return_value=later),
+            patch("charm.time.sleep") as sleep,
+            patch.object(ops.Container, "restart") as restart,
+        ):
+            out = context.run(context.on.update_status(), _state(container))
+        assert out.unit_status == ops.MaintenanceStatus(constants.MSG_NIFI_STARTING)
+        restart.assert_called_once_with(constants.SERVICE_NAME)
+        sleep.assert_not_called()
+
+    def test_compares_the_leaf_certificate(self, context, container, client_dir):
+        """cert.pem also holds the intermediate; NiFi serves the leaf."""
+        with (
+            patch.object(
+                TLSCertificatesRequiresV4, "get_assigned_certificate", _assigned_via_intermediate
+            ),
+            patch("charm.serves_certificate", return_value=True) as serves,
+        ):
+            out = context.run(context.on.update_status(), _state(container))
+        assert out.unit_status == ops.ActiveStatus()
+        pem = _workload_file(out, context, constants.TLS_CERT_PATH).read_bytes()
+        chain = x509.load_pem_x509_certificates(pem)
+        assert len(chain) == 2
+        (leaf,) = [c for c in chain if POD_FQDN in c.subject.rfc4514_string()]
+        der = leaf.public_bytes(serialization.Encoding.DER)
+        serves.assert_called_with(POD_FQDN, constants.NIFI_HTTPS_PORT, der)
+
+    def test_unreadable_certificate_is_maintenance(self, context, container, client_dir):
+        real_pull = ops.Container.pull
+
+        def _pull(self, path, *args, **kwargs):
+            if path == constants.TLS_CERT_PATH:
+                raise ops.pebble.APIError({}, 500, "error", "pull failed")
+            return real_pull(self, path, *args, **kwargs)
+
+        with (
+            patch.object(ops.Container, "pull", autospec=True, side_effect=_pull),
+            patch.object(ops.Container, "restart") as restart,
+        ):
+            out = context.run(context.on.update_status(), _state(container))
+        assert out.unit_status == ops.MaintenanceStatus(constants.MSG_TLS_READ_FAILED)
+        restart.assert_not_called()
+
+    def test_waits_for_nifi_to_reload_a_new_certificate(self, context, container, client_dir):
+        with (
+            patch("charm.serves_certificate", side_effect=[False, False, True]),
+            patch("charm.time.sleep") as sleep,
+            patch.object(ops.Container, "restart") as restart,
+        ):
+            out = context.run(context.on.update_status(), _state(container))
+        assert out.unit_status == ops.ActiveStatus()
+        assert sleep.call_count == 2
+        restart.assert_not_called()
+
+    def test_nifi_not_answering_is_maintenance_without_waiting(
+        self, context, container, client_dir
+    ):
+        """Right after a restart NiFi isn't listening yet; that isn't a reload to wait for."""
+        refused = NifiConnectionError("refused")
+        refused.__cause__ = ConnectionRefusedError()
+        with (
+            patch("charm.serves_certificate", side_effect=refused),
+            patch("charm.time.sleep") as sleep,
+        ):
+            out = context.run(context.on.update_status(), _state(container))
+        assert out.unit_status == ops.MaintenanceStatus(constants.MSG_NIFI_STARTING)
+        sleep.assert_not_called()
+
+    def test_checked_as_soon_as_nifi_comes_up(self, context, container, client_dir):
+        """The ready check recovering runs reconcile, which catches a stale certificate."""
+        check = next(iter(container.check_infos))
+        with (
+            patch("charm.serves_certificate", return_value=False),
+            patch.object(constants, "TLS_RELOAD_WAIT", 0),
+            patch.object(ops.Container, "restart") as restart,
+        ):
+            context.run(context.on.pebble_check_recovered(container, check), _state(container))
+        restart.assert_called_once_with(constants.SERVICE_NAME)
+
+    def test_handshake_failing_while_nifi_reloads_is_retried(self, context, container, client_dir):
+        failed = NifiConnectionError("handshake failed")
+        failed.__cause__ = ssl.SSLError()
+        with (
+            patch("charm.serves_certificate", side_effect=[failed, True]),
+            patch("charm.time.sleep"),
+        ):
+            out = context.run(context.on.update_status(), _state(container))
+        assert out.unit_status == ops.ActiveStatus()
+
+    def test_handshake_still_failing_after_the_wait_does_not_restart_nifi(
+        self, context, container, client_dir
+    ):
+        """Restarting wouldn't fix a handshake that keeps failing, so don't loop on it."""
+        failed = NifiConnectionError("handshake failed")
+        failed.__cause__ = ssl.SSLError()
+        later = time.time() + constants.TLS_RELOAD_WAIT + 60
+        with (
+            patch("charm.serves_certificate", side_effect=failed),
+            patch("charm.time.time", return_value=later),
+            patch.object(ops.Container, "restart") as restart,
+        ):
+            out = context.run(context.on.update_status(), _state(container))
+        assert out.unit_status == ops.MaintenanceStatus(constants.MSG_NIFI_STARTING)
+        restart.assert_not_called()
+
+    def test_failed_restart_goes_blocked(self, context, container, client_dir):
+        later = time.time() + constants.TLS_RELOAD_WAIT + 60
+        with (
+            patch("charm.serves_certificate", return_value=False),
+            patch("charm.time.time", return_value=later),
+            patch.object(
+                ops.Container,
+                "restart",
+                side_effect=ops.pebble.APIError({}, 500, "error", "restart failed"),
+            ),
+        ):
+            out = context.run(context.on.update_status(), _state(container))
+        assert out.unit_status == ops.BlockedStatus(constants.MSG_SERVICE_START_FAILED)
 
 
 @patch.object(TLSCertificatesRequiresV4, "get_assigned_certificate", _BOTH_ISSUED)

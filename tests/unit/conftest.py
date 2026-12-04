@@ -319,8 +319,14 @@ def make_ingress_relation(url: str | None = None) -> ops.testing.Relation:
 
 @pytest.fixture(autouse=True)
 def _block_http():
-    """Prevent real calls to the NiFi API in unit tests; every call returns {}."""
-    with patch("nifi_rest_client.NifiRestClient._request", return_value={}):
+    """Prevent real calls to NiFi in unit tests.
+
+    Every API call returns {}, and NiFi serves the certificate on disk.
+    """
+    with (
+        patch("nifi_rest_client.NifiRestClient._request", return_value={}),
+        patch("charm.serves_certificate", return_value=True),
+    ):
         yield
 
 

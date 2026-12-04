@@ -40,7 +40,7 @@ integration *args: clean pack-charm
 	uv sync --group integration
 	uv run tox -e integration -- {{args}}
 
-just get-system-state:
+get-system-state:
 	#!/usr/bin/bash
 
 	df -h

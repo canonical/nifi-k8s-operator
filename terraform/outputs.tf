@@ -5,8 +5,10 @@ output "application" {
 
 output "requires" {
   value = {
-    certificates = "certificates"
-    git-registry = "git-registry"
-    ingress      = "ingress"
+    certificates    = "certificates"
+    git-registry    = "git-registry"
+    ingress         = "ingress"
+    oauth           = "oauth"
+    receive-ca-cert = "receive-ca-cert"
   }
 }

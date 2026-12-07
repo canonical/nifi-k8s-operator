@@ -83,6 +83,14 @@ requires:
     interface: ingress
     optional: true
     limit: 1
+  oauth:
+    interface: oauth
+    optional: true
+    limit: 1
+  receive-ca-cert:
+    interface: certificate_transfer
+    optional: true
+    limit: 1
 
 config:
   options:
@@ -100,3 +108,12 @@ config:
           juju config nifi-k8s sensitive-props-key=<secret-id>
 
         The charm remains in BlockedStatus until this secret is configured.
+    oidc-admin-group:
+      type: string
+      default: admin
+      description: |
+        Identity Platform group whose members get NiFi admin rights. Must
+        match a group name in the ID token "groups" claim exactly.
+
+        Used only with the oauth relation. After a change, the group with the
+        old name is kept with its policies; remove it in NiFi if no longer wanted.

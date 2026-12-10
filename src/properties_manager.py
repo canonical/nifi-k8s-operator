@@ -4,6 +4,7 @@
 """NiFi configuration file renderer and property manager."""
 
 import logging
+from dataclasses import dataclass, field
 
 import ops
 from jinja2 import Environment, FileSystemLoader, TemplateError
@@ -13,6 +14,27 @@ import constants
 logger = logging.getLogger(__name__)
 
 _TEMPLATES_DIR = "src/templates"
+
+
+@dataclass(frozen=True)
+class OidcSettings:
+    """The identity provider's client registration, for NiFi's OIDC login."""
+
+    discovery_url: str
+    client_id: str
+    client_secret: str = field(repr=False)
+    # The provider's name for the groups claim; empty means the default.
+    groups_claim: str = ""
+
+    @property
+    def complete(self) -> bool:
+        """Whether NiFi has all it needs to start with OIDC login."""
+        return bool(self.discovery_url and self.client_id and self.client_secret)
+
+
+def _java_property_value(value: str) -> str:
+    """Escape a value so Java's Properties.load reads it back unchanged, on one line."""
+    return value.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r")
 
 
 class NifiPropertiesManager:
@@ -26,6 +48,7 @@ class NifiPropertiesManager:
             # byte for byte what it was before the HTTPS block existed.
             trim_blocks=True,
         )
+        self._env.filters["java_property"] = _java_property_value
 
     def render_nifi_properties(
         self,
@@ -33,6 +56,7 @@ class NifiPropertiesManager:
         proxy_host: str = "",
         proxy_context_path: str = "",
         https_host: str = "",
+        oidc: OidcSettings | None = None,
     ) -> str:
         """Render nifi.properties from the Jinja2 template.
 
@@ -45,7 +69,12 @@ class NifiPropertiesManager:
             https_host: The pod FQDN, the name on the server certificate. When
                 set, NiFi serves HTTPS on it only (with the TLS files, identity
                 mapping and managed authorizer); when empty, HTTP as today.
+            oidc: The identity provider's client registration. Rendered over
+                HTTPS only, and only when complete; anonymous access is turned
+                off exactly when it is rendered.
         """
+        if not (https_host and oidc and oidc.complete):
+            oidc = None
         context = {
             "data_dir": constants.DATA_DIR,
             "content_repo_dir": constants.CONTENT_REPO_DIR,
@@ -63,6 +92,17 @@ class NifiPropertiesManager:
             "tls_ca_path": constants.TLS_CA_PATH,
             "tls_reload_interval": constants.TLS_RELOAD_INTERVAL,
             "authorizers_xml_path": constants.AUTHORIZERS_XML_PATH,
+            "allow_anonymous": oidc is None,
+            "oidc": oidc,
+            "oidc_groups_claim": (oidc and oidc.groups_claim)
+            or constants.OIDC_DEFAULT_GROUPS_CLAIM,
+            "oidc_identifying_claim": constants.OIDC_IDENTIFYING_CLAIM,
+            "oidc_fallback_identifying_claim": constants.OIDC_FALLBACK_IDENTIFYING_CLAIM,
+            "oidc_additional_scopes": constants.OIDC_ADDITIONAL_SCOPES,
+            "oidc_truststore_strategy": constants.OIDC_TRUSTSTORE_STRATEGY,
+            "oidc_token_refresh_window": constants.OIDC_TOKEN_REFRESH_WINDOW,
+            "oidc_connect_timeout": constants.OIDC_CONNECT_TIMEOUT,
+            "oidc_read_timeout": constants.OIDC_READ_TIMEOUT,
         }
         try:
             return self._env.get_template("nifi.properties.j2").render(**context)

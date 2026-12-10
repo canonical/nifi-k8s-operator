@@ -124,8 +124,10 @@ OIDC_FALLBACK_IDENTIFYING_CLAIM = "sub"
 OIDC_DEFAULT_GROUPS_CLAIM = "groups"
 # NiFi requests openid and email itself; offline_access gets a refresh token.
 OIDC_ADDITIONAL_SCOPES = "offline_access"
-# Trust the CAs in ca.pem (NiFi's truststore) for calls to the identity provider.
-OIDC_TRUSTSTORE_STRATEGY = "NIFI"
+# What NiFi trusts for its calls to the identity provider: NIFI is ca.pem (NiFi's
+# truststore, where CAs from receive-ca-cert land), JDK is the JVM's public CAs.
+OIDC_TRUSTSTORE_NIFI = "NIFI"
+OIDC_TRUSTSTORE_JDK = "JDK"
 OIDC_TOKEN_REFRESH_WINDOW = 60  # seconds
 OIDC_CONNECT_TIMEOUT = 5  # seconds
 OIDC_READ_TIMEOUT = 5  # seconds

@@ -25,6 +25,8 @@ class OidcSettings:
     client_secret: str = field(repr=False)
     # The provider's name for the groups claim; empty means the default.
     groups_claim: str = ""
+    # NIFI for an IdP whose CA is in ca.pem, JDK for one signed by a public CA.
+    truststore_strategy: str = constants.OIDC_TRUSTSTORE_NIFI
 
     @property
     def complete(self) -> bool:
@@ -99,7 +101,6 @@ class NifiPropertiesManager:
             "oidc_identifying_claim": constants.OIDC_IDENTIFYING_CLAIM,
             "oidc_fallback_identifying_claim": constants.OIDC_FALLBACK_IDENTIFYING_CLAIM,
             "oidc_additional_scopes": constants.OIDC_ADDITIONAL_SCOPES,
-            "oidc_truststore_strategy": constants.OIDC_TRUSTSTORE_STRATEGY,
             "oidc_token_refresh_window": constants.OIDC_TOKEN_REFRESH_WINDOW,
             "oidc_connect_timeout": constants.OIDC_CONNECT_TIMEOUT,
             "oidc_read_timeout": constants.OIDC_READ_TIMEOUT,

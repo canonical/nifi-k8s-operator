@@ -251,6 +251,17 @@ class TestRenderNifiPropertiesOidc:
         oidc = OidcSettings(_DISCOVERY_URL, "nifi-client", "s3cret", groups_claim="roles")
         assert self._render(generator, oidc)["nifi.security.user.oidc.claim.groups"] == "roles"
 
+    def test_uses_the_given_truststore_strategy(self, generator):
+        """JDK is for an identity provider signed by a public CA, which ca.pem doesn't hold."""
+        oidc = OidcSettings(
+            _DISCOVERY_URL,
+            "nifi-client",
+            "s3cret",
+            truststore_strategy=constants.OIDC_TRUSTSTORE_JDK,
+        )
+        props = self._render(generator, oidc)
+        assert props["nifi.security.user.oidc.truststore.strategy"] == "JDK"
+
     @pytest.mark.parametrize(
         "oidc",
         [

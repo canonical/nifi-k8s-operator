@@ -81,6 +81,7 @@ NIFI_KILL_DELAY = "25s"
 SENSITIVE_PROPS_KEY_CONFIG = "sensitive-props-key"
 SENSITIVE_PROPS_KEY_FIELD = "sensitive-props-key"
 SENSITIVE_PROPS_KEY_MIN_LENGTH = 12
+OIDC_ADMIN_GROUP_CONFIG = "oidc-admin-group"
 
 # Unit status messages
 MSG_PEBBLE_NOT_READY = "Cannot connect to workload container"
@@ -114,6 +115,8 @@ MSG_GIT_REGISTRY_SSH_UNSUPPORTED = (
 CERTIFICATES_RELATION = "certificates"
 GIT_REGISTRY_RELATION = "git-registry"
 INGRESS_RELATION = "ingress"
+OAUTH_RELATION = "oauth"
+RECEIVE_CA_CERT_RELATION = "receive-ca-cert"
 
 # NiFi flow registry client
 FLOW_REGISTRY_CLIENT_NAME = "juju-git-registry"

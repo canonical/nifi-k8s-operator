@@ -11,12 +11,12 @@ nifi.flowcontroller.graceful.shutdown.period=10 sec
 nifi.flowservice.writedelay.interval=500 ms
 
 # Authentication (Required for http mode only)
-nifi.security.allow.anonymous.authentication=true
+nifi.security.allow.anonymous.authentication={{ 'true' if allow_anonymous else 'false' }}
 
 # Network
 {% if https_host %}
-# HTTPS only. Anonymous is still allowed above, but the managed authorizer
-# gives it no permissions.
+# HTTPS only. Without OIDC, anonymous is still allowed above, but the
+# managed authorizer gives it no permissions.
 nifi.web.http.host=
 nifi.web.http.port=
 nifi.web.https.host={{ https_host }}
@@ -47,6 +47,23 @@ nifi.security.identity.mapping.transform.dn=NONE
 nifi.security.user.authorizer=managed-authorizer
 nifi.authorizer.configuration.file={{ authorizers_xml_path }}
 nifi.security.user.login.identity.provider=
+{% if oidc %}
+
+# Single sign-on with the identity provider from the oauth relation; anonymous
+# access is off above. NiFi loads the discovery document once, at startup.
+nifi.security.user.oidc.discovery.url={{ oidc.discovery_url | java_property }}
+nifi.security.user.oidc.client.id={{ oidc.client_id | java_property }}
+nifi.security.user.oidc.client.secret={{ oidc.client_secret | java_property }}
+nifi.security.user.oidc.claim.identifying.user={{ oidc_identifying_claim }}
+nifi.security.user.oidc.fallback.claims.identifying.user={{ oidc_fallback_identifying_claim }}
+nifi.security.user.oidc.claim.groups={{ oidc_groups_claim | java_property }}
+nifi.security.user.oidc.additional.scopes={{ oidc_additional_scopes }}
+nifi.security.user.oidc.preferred.jwsalgorithm=
+nifi.security.user.oidc.truststore.strategy={{ oidc.truststore_strategy }}
+nifi.security.user.oidc.token.refresh.window={{ oidc_token_refresh_window }} secs
+nifi.security.user.oidc.connect.timeout={{ oidc_connect_timeout }} secs
+nifi.security.user.oidc.read.timeout={{ oidc_read_timeout }} secs
+{% endif %}
 {% else %}
 nifi.web.http.host={{ http_host }}
 nifi.web.http.port={{ http_port }}

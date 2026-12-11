@@ -31,7 +31,7 @@ class OidcSettings:
     @property
     def complete(self) -> bool:
         """Whether NiFi has all it needs to start with OIDC login."""
-        return bool(self.discovery_url and self.client_id and self.client_secret)
+        return all(v.strip() for v in (self.discovery_url, self.client_id, self.client_secret))
 
 
 def _java_property_value(value: str) -> str:

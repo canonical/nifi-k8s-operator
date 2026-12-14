@@ -870,7 +870,7 @@ class NifiK8SOperatorCharm(ops.CharmBase):
             logger.exception("Failed to render nifi.properties: %s", e)
             raise ExitWithStatusError(constants.MSG_CONFIG_WRITE_FAILED, ops.BlockedStatus)
 
-        # 0600: it holds the sensitive properties key.
+        # 0600: it holds the sensitive properties key and, with OIDC, the client secret.
         try:
             # nifi.sh rewrites the file with a final newline; that alone isn't a change.
             if self._container.exists(constants.NIFI_PROPERTIES_PATH):

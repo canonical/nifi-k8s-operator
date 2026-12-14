@@ -12,7 +12,7 @@ import yaml
 from conftest import java_properties
 
 import constants
-from properties_manager import NifiPropertiesManager
+from properties_manager import NifiPropertiesManager, OidcSettings
 
 _TEST_KEY = "test-sensitive-key-32-characters!"
 _IDENTITY = "CN=charm.nifi-k8s.test-model.svc.cluster.local"
@@ -213,6 +213,87 @@ class TestRenderNifiPropertiesHttps:
         value = https["nifi.security.identity.mapping.value.dn"].replace("$1", r"\1")
         match = re.match(pattern, identity)
         assert (match.expand(value) if match else identity) == mapped
+
+
+_DISCOVERY_URL = "https://idp.example.com/.well-known/openid-configuration"
+_OIDC = OidcSettings(discovery_url=_DISCOVERY_URL, client_id="nifi-client", client_secret="s3cret")
+_OIDC_PREFIX = "nifi.security.user.oidc."
+
+
+class TestRenderNifiPropertiesOidc:
+    def _render(self, generator, oidc, https_host=_POD_FQDN) -> dict[str, str]:
+        return java_properties(
+            generator.render_nifi_properties(
+                sensitive_props_key=_TEST_KEY, https_host=https_host, oidc=oidc
+            )
+        )
+
+    def test_renders_the_oidc_block_and_turns_anonymous_off(self, generator):
+        props = self._render(generator, _OIDC)
+        oidc = {k: v for k, v in props.items() if k.startswith(_OIDC_PREFIX)}
+        assert oidc == {
+            "nifi.security.user.oidc.discovery.url": _DISCOVERY_URL,
+            "nifi.security.user.oidc.client.id": "nifi-client",
+            "nifi.security.user.oidc.client.secret": "s3cret",
+            "nifi.security.user.oidc.claim.identifying.user": "email",
+            "nifi.security.user.oidc.fallback.claims.identifying.user": "sub",
+            "nifi.security.user.oidc.claim.groups": "groups",
+            "nifi.security.user.oidc.additional.scopes": "offline_access",
+            "nifi.security.user.oidc.preferred.jwsalgorithm": "",
+            "nifi.security.user.oidc.truststore.strategy": "NIFI",
+            "nifi.security.user.oidc.token.refresh.window": "60 secs",
+            "nifi.security.user.oidc.connect.timeout": "5 secs",
+            "nifi.security.user.oidc.read.timeout": "5 secs",
+        }
+        assert props["nifi.security.allow.anonymous.authentication"] == "false"
+
+    def test_uses_the_providers_groups_claim(self, generator):
+        oidc = OidcSettings(_DISCOVERY_URL, "nifi-client", "s3cret", groups_claim="roles")
+        assert self._render(generator, oidc)["nifi.security.user.oidc.claim.groups"] == "roles"
+
+    def test_uses_the_given_truststore_strategy(self, generator):
+        """JDK is for an identity provider signed by a public CA, which ca.pem doesn't hold."""
+        oidc = OidcSettings(
+            _DISCOVERY_URL,
+            "nifi-client",
+            "s3cret",
+            truststore_strategy=constants.OIDC_TRUSTSTORE_JDK,
+        )
+        props = self._render(generator, oidc)
+        assert props["nifi.security.user.oidc.truststore.strategy"] == "JDK"
+
+    @pytest.mark.parametrize(
+        "oidc",
+        [
+            None,
+            OidcSettings("", "nifi-client", "s3cret"),
+            OidcSettings(_DISCOVERY_URL, "", "s3cret"),
+            OidcSettings(_DISCOVERY_URL, "nifi-client", ""),
+        ],
+        ids=["absent", "no-discovery-url", "no-client-id", "no-client-secret"],
+    )
+    def test_absent_or_incomplete_oidc_renders_nothing(self, generator, oidc):
+        """NiFi would fail to start, or stay locked, with a partial block."""
+        props = self._render(generator, oidc)
+        assert not [k for k in props if k.startswith(_OIDC_PREFIX)]
+        assert props["nifi.security.allow.anonymous.authentication"] == "true"
+
+    def test_http_ignores_oidc(self, generator):
+        """NiFi's login cookies are HTTPS only; the HTTP render must not change."""
+        content = generator.render_nifi_properties(sensitive_props_key=_TEST_KEY, oidc=_OIDC)
+        assert content == _HTTP_SNAPSHOT.read_text()
+
+    def test_provider_values_stay_one_property_each(self, generator):
+        """Java's Properties.load reads a backslash as an escape and a newline as a new key."""
+        oidc = OidcSettings(_DISCOVERY_URL, "nifi-client", "a\\b\r\nnifi.injected=x")
+        content = generator.render_nifi_properties(
+            sensitive_props_key=_TEST_KEY, https_host=_POD_FQDN, oidc=oidc
+        )
+        assert "nifi.security.user.oidc.client.secret=a\\\\b\\r\\nnifi.injected=x\n" in content
+        assert "nifi.injected" not in java_properties(content)
+
+    def test_secret_is_not_in_repr(self):
+        assert "s3cret" not in repr(_OIDC)
 
 
 class TestRenderStateManagementXml:

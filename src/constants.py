@@ -118,6 +118,20 @@ INGRESS_RELATION = "ingress"
 OAUTH_RELATION = "oauth"
 RECEIVE_CA_CERT_RELATION = "receive-ca-cert"
 
+# OIDC single sign-on (nifi.properties)
+OIDC_IDENTIFYING_CLAIM = "email"
+OIDC_FALLBACK_IDENTIFYING_CLAIM = "sub"
+OIDC_DEFAULT_GROUPS_CLAIM = "groups"
+# NiFi requests openid and email itself; offline_access gets a refresh token.
+OIDC_ADDITIONAL_SCOPES = "offline_access"
+# What NiFi trusts for its calls to the identity provider: NIFI is ca.pem (NiFi's
+# truststore, where CAs from receive-ca-cert land), JDK is the JVM's public CAs.
+OIDC_TRUSTSTORE_NIFI = "NIFI"
+OIDC_TRUSTSTORE_JDK = "JDK"
+OIDC_TOKEN_REFRESH_WINDOW = 60  # seconds
+OIDC_CONNECT_TIMEOUT = 5  # seconds
+OIDC_READ_TIMEOUT = 5  # seconds
+
 # NiFi flow registry client
 FLOW_REGISTRY_CLIENT_NAME = "juju-git-registry"
 

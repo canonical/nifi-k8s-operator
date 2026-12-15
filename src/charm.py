@@ -162,7 +162,6 @@ class NifiK8SOperatorCharm(ops.CharmBase):
             self.on[constants.OAUTH_RELATION].relation_created,
             self.oauth.on.oauth_info_changed,
             self.oauth.on.oauth_info_removed,
-            self.oauth.on.invalid_client_config,
         ]:
             self.framework.observe(event, self._reconcile)
 

@@ -377,6 +377,9 @@ class NifiK8SOperatorCharm(ops.CharmBase):
         """
         if not self.model.get_relation(constants.OAUTH_RELATION):
             return None
+        # If a prerequisite goes away, the last published client config stays in
+        # the databag. Clearing it wouldn't unregister the client (only removing
+        # the relation does), and the next registration overwrites it
         try:
             if not self.model.get_relation(constants.CERTIFICATES_RELATION):
                 raise ExitWithStatusError(constants.MSG_OAUTH_REQUIRES_TLS, ops.BlockedStatus)

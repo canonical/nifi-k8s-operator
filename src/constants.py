@@ -110,6 +110,14 @@ MSG_GIT_REGISTRY_SSH_UNSUPPORTED = (
     "NiFi flow registry does not support SSH auth; "
     "reconfigure git-integrator with credentials (personal access token)"
 )
+MSG_OAUTH_REQUIRES_TLS = "oauth relation requires HTTPS; relate a TLS provider"
+MSG_OAUTH_REQUIRES_INGRESS = "oauth relation requires ingress (OIDC callback URL)"
+MSG_OAUTH_REQUIRES_HTTPS_INGRESS = (
+    "oauth relation requires an HTTPS ingress URL; enable TLS on the ingress provider"
+)
+MSG_OAUTH_INVALID_CLIENT_CONFIG = "Invalid OAuth client config; see juju debug-log"
+MSG_OAUTH_INVALID_PROVIDER_DATA = "Cannot read the OAuth provider data; see juju debug-log"
+MSG_OAUTH_WAITING_CLIENT = "Waiting for OAuth client registration"
 
 # Relation names
 CERTIFICATES_RELATION = "certificates"
@@ -131,6 +139,15 @@ OIDC_TRUSTSTORE_JDK = "JDK"
 OIDC_TOKEN_REFRESH_WINDOW = 60  # seconds
 OIDC_CONNECT_TIMEOUT = 5  # seconds
 OIDC_READ_TIMEOUT = 5  # seconds
+
+# OAuth client registration over the oauth relation. The scope is ours, never the
+# provider's databag scope, which lists what it supports (airflow-coordinator-k8s#80).
+# It must cover what NiFi requests: openid, email and the additional scopes.
+OAUTH_SCOPE = f"openid email {OIDC_ADDITIONAL_SCOPES}"
+OAUTH_GRANT_TYPES = ("authorization_code", "refresh_token")
+OAUTH_TOKEN_ENDPOINT_AUTH_METHOD = "client_secret_basic"
+# Relative to NiFi's root, so after the ingress context path.
+OIDC_CALLBACK_PATH = "/nifi-api/access/oidc/callback"
 
 # NiFi flow registry client
 FLOW_REGISTRY_CLIENT_NAME = "juju-git-registry"

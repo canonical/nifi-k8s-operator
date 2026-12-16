@@ -15,6 +15,12 @@ from urllib.parse import urlparse
 
 import charms.git_integrator.v0.git as git
 import ops
+from charmlibs.interfaces.oauth import (
+    ClientConfig,
+    ClientConfigError,
+    DataValidationError,
+    OAuthRequirer,
+)
 from charmlibs.interfaces.tls_certificates import (
     Certificate,
     CertificateRequestAttributes,
@@ -121,6 +127,9 @@ class NifiK8SOperatorCharm(ops.CharmBase):
             refresh_events=[self.on.upgrade_charm, self.ingress.on.ready, self.ingress.on.revoked],
         )
 
+        # Reconcile publishes the client config, once the callback URL is known.
+        self.oauth = OAuthRequirer(self, relation_name=constants.OAUTH_RELATION)
+
         for event in [
             self.on[constants.CONTAINER_NAME].pebble_ready,
             # NiFi's ready check fails while NiFi starts and recovers once it's up,
@@ -148,6 +157,11 @@ class NifiK8SOperatorCharm(ops.CharmBase):
             self.on[constants.CERTIFICATES_RELATION].relation_created,
             self.on[constants.CERTIFICATES_RELATION].relation_changed,
             self.on[constants.CERTIFICATES_RELATION].relation_broken,
+            # The library publishes nothing on relation-created, since the client
+            # config needs the ingress URL; reconcile publishes it.
+            self.on[constants.OAUTH_RELATION].relation_created,
+            self.oauth.on.oauth_info_changed,
+            self.oauth.on.oauth_info_removed,
         ]:
             self.framework.observe(event, self._reconcile)
 
@@ -283,6 +297,99 @@ class NifiK8SOperatorCharm(ops.CharmBase):
 
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
         return f"{parsed.hostname}:{port}", parsed.path.rstrip("/")
+
+    def _oidc_redirect_uri(self) -> str:
+        """NiFi's OIDC callback URL behind the ingress, with the port written out.
+
+        NiFi sends the URL it builds from the proxy host and context path, always
+        with the port, and the provider compares it byte for byte with this one.
+
+        Raises:
+            ExitWithStatusError(BlockedStatus): Without ingress, or if the ingress URL
+                isn't HTTPS (NiFi's login cookies are HTTPS only). A pending URL is
+                reported by `_check_ingress`, which runs first.
+        """
+        if not self.model.get_relation(constants.INGRESS_RELATION):
+            raise ExitWithStatusError(constants.MSG_OAUTH_REQUIRES_INGRESS, ops.BlockedStatus)
+        if urlparse(self.ingress.url or "").scheme != "https":
+            raise ExitWithStatusError(
+                constants.MSG_OAUTH_REQUIRES_HTTPS_INGRESS, ops.BlockedStatus
+            )
+        proxy_host, proxy_context_path = self._ingress_proxy_settings()
+        return f"https://{proxy_host}{proxy_context_path}{constants.OIDC_CALLBACK_PATH}"
+
+    def _register_oauth_client(self, redirect_uri: str) -> None:
+        """Publish the OAuth client config, from the leader only.
+
+        It goes in the application databag, which only the leader can write.
+        Every unit validates it, so they all report a config the provider can't use.
+
+        Raises:
+            ExitWithStatusError(BlockedStatus): If the config is invalid.
+        """
+        config = ClientConfig(
+            # One URI: the library publishes it as a plain string, which providers
+            # before oauth 1.2 require.
+            redirect_uri=redirect_uri,
+            scope=constants.OAUTH_SCOPE,
+            grant_types=list(constants.OAUTH_GRANT_TYPES),
+            token_endpoint_auth_method=constants.OAUTH_TOKEN_ENDPOINT_AUTH_METHOD,
+        )
+        try:
+            config.validate()
+            if self.unit.is_leader():
+                self.oauth.update_client_config(config)
+        except ClientConfigError as e:
+            logger.error("Invalid OAuth client config: %s", e)
+            raise ExitWithStatusError(
+                constants.MSG_OAUTH_INVALID_CLIENT_CONFIG, ops.BlockedStatus
+            ) from e
+
+    def _check_oauth_provider_info(self) -> None:
+        """Check the provider has registered the client, reading its data afresh.
+
+        The library reads the client secret with refresh=True, so a rotated secret
+        is picked up. A provider that names no groups claim (Hydra before the
+        charmlibs oauth library) doesn't hold anything up: NiFi uses `groups`.
+
+        Raises:
+            ExitWithStatusError: Waiting until the provider has registered the
+                client; Blocked if its data or the client secret can't be read.
+        """
+        try:
+            info = self.oauth.get_provider_info()
+        except (DataValidationError, ops.ModelError, KeyError) as e:
+            logger.error("Cannot read the OAuth provider data: %s", e)
+            raise ExitWithStatusError(
+                constants.MSG_OAUTH_INVALID_PROVIDER_DATA, ops.BlockedStatus
+            ) from e
+        if not info or not info.client_id or not info.client_secret:
+            raise ExitWithStatusError(constants.MSG_OAUTH_WAITING_CLIENT, ops.WaitingStatus)
+
+    def _reconcile_oauth(self, https: bool) -> ExitWithStatusError | None:
+        """Register the OAuth client, and check the provider has registered it.
+
+        Problems are returned rather than raised, so they don't hold back the
+        rest of reconcile.
+
+        Returns:
+            The status to report last, or None.
+        """
+        if not self.model.get_relation(constants.OAUTH_RELATION):
+            return None
+        # If a prerequisite goes away, the last published client config stays in
+        # the databag. Clearing it wouldn't unregister the client (only removing
+        # the relation does), and the next registration overwrites it
+        try:
+            if not self.model.get_relation(constants.CERTIFICATES_RELATION):
+                raise ExitWithStatusError(constants.MSG_OAUTH_REQUIRES_TLS, ops.BlockedStatus)
+            self._register_oauth_client(self._oidc_redirect_uri())
+            if https:
+                # Until then, the TLS status says what's missing.
+                self._check_oauth_provider_info()
+        except ExitWithStatusError as e:
+            return e
+        return None
 
     @staticmethod
     def _fit_common_name(full: str, short: str) -> str | None:
@@ -1087,18 +1194,20 @@ class NifiK8SOperatorCharm(ops.CharmBase):
            serves HTTPS, stop here until this unit's files are written. This
            comes before the relation checks, so a renewal is never held back.
         5. Check git-registry and ingress relation readiness.
-        6. Ensure storage directories exist.
-        7. Render and push authorizers.xml (with the certificates relation),
+        6. With the oauth relation: publish the OAuth client config (leader only),
+           and over HTTPS check the provider has registered the client.
+        7. Ensure storage directories exist.
+        8. Render and push authorizers.xml (with the certificates relation),
            state-management.xml and nifi.properties.
-        8. Apply pebble layer and (re)start the service as needed. On HTTPS,
+        9. Apply pebble layer and (re)start the service as needed. On HTTPS,
            record that HTTPS is enabled. Publish the ingress requirements again
            for what NiFi now serves.
-        9. Wait for NiFi to become ready. Over HTTPS, check NiFi serves the
-           certificate on disk, and sees the charm as its admin.
-        10. Configure or clean up the flow registry client via REST API.
-        11. On HTTP with the certificates relation, report the TLS status: Waiting
-            for the certificates, or Blocked. This comes last, so a TLS problem
-            doesn't hold back HTTP.
+        10. Wait for NiFi to become ready. Over HTTPS, check NiFi serves the
+            certificate on disk, and sees the charm as its admin.
+        11. Configure or clean up the flow registry client via REST API.
+        12. Report the deferred statuses: on HTTP with the certificates relation,
+            Waiting for the certificates or Blocked; then the oauth status. They
+            come last, so they don't hold back the rest.
         """
         new_key = None
         was_running = False
@@ -1110,6 +1219,7 @@ class NifiK8SOperatorCharm(ops.CharmBase):
             https, tls_status = self._decide_https()
             self._check_git_registry()
             self._check_ingress()
+            oauth_status = self._reconcile_oauth(https)
             self._ensure_storage_dirs()
             https_host = socket.getfqdn() if https else ""
             authorizers_changed = self._write_authorizers_xml()
@@ -1138,6 +1248,8 @@ class NifiK8SOperatorCharm(ops.CharmBase):
             self._reconcile_git_registry(client)
             if tls_status:
                 raise tls_status
+            if oauth_status:
+                raise oauth_status
         except ExitWithStatusError as e:
             if new_key is not None and was_running:
                 self._start_after_rotation()
